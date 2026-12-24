@@ -28,13 +28,27 @@ from app.security.logging_filter import setup_security_logging, get_secure_uvico
 # Initialize hardened log redaction for desktop launcher
 setup_security_logging()
 
+def _local_host(host: str) -> str:
+    """Maps a wildcard bind address to the loopback address of the same IP family."""
+    host = host.strip("[]")
+    return {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+
+def build_local_url(host: str, port: int) -> str:
+    """Builds a browser URL for the bind address (IPv6 literals need brackets)."""
+    check_host = _local_host(host)
+    return f"http://[{check_host}]:{port}" if ":" in check_host else f"http://{check_host}:{port}"
+
 def is_port_available(host: str, port: int) -> bool:
     """Checks whether a TCP port is open and available for binding."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    check_host = _local_host(host)
+    family = socket.AF_INET6 if ":" in check_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
-        # 127.0.0.1 check for local connections
-        check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-        return s.connect_ex((check_host, port)) != 0
+        try:
+            return s.connect_ex((check_host, port)) != 0
+        except OSError:
+            # Unresolvable host or missing IP family: let the server report the bind error
+            return True
 
 def find_available_port(host: str, start_port: int = 8000, max_attempts: int = 100) -> int:
     """Finds an available TCP port starting from start_port."""
@@ -48,8 +62,7 @@ def wait_for_server_and_open_browser(host: str, port: int, max_wait: float = 10.
     Polls the server until it is accepting TCP connections,
     then launches the system's default web browser.
     """
-    check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    url = f"http://{check_host}:{port}"
+    url = build_local_url(host, port)
     start_time = time.time()
 
     while time.time() - start_time < max_wait:
@@ -67,12 +80,16 @@ def wait_for_server_and_open_browser(host: str, port: int, max_wait: float = 10.
     print(f"[!] Server readiness check timed out. Please navigate to {url} manually.")
 
 def print_banner(host: str, port: int):
-    check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    url = f"http://{check_host}:{port}"
+    url = build_local_url(host, port)
     docs_url = f"{url}/docs"
 
     db_type = "PostgreSQL" if "postgresql" in settings.DATABASE_URL.lower() else "SQLite (Local File)"
     auth_status = "ENABLED (RBAC)" if settings.AUTH_ENABLED else "DISABLED (Dev Mode)"
+
+    if _local_host(host) == host and host in ("127.0.0.1", "::1", "localhost"):
+        bind_notice = "Running in standalone defensive mode on local loopback interface."
+    else:
+        bind_notice = f"WARNING: bound to {host}; other machines on the network can reach this server."
 
     creds_notice = ""
     if getattr(settings, "FIRST_RUN_GENERATED", False):
@@ -105,7 +122,7 @@ def print_banner(host: str, port: int):
   [+] Host Sensor    : Native EDR-Lite (Process Trees, Sockets, LOLBins)
   [+] MITRE ATT&CK   : Enterprise v14 Mappings Active
 ================================================================{creds_notice}
-  INFO: Running in standalone defensive mode on local loopback interface.
+  INFO: {bind_notice}
   Press Ctrl+C to terminate the server.
 ================================================================
 """
@@ -168,7 +185,7 @@ def main():
         print("[!] Please run with --workers 1 or deploy with a centralized session store.")
         sys.exit(1)
 
-    host = args.host
+    host = args.host.strip("[]")
     requested_port = args.port
 
     if args.strict_port:

@@ -23,7 +23,7 @@
                     {{ 'CRITICAL' if item.risk_score >= 75 else ('HIGH' if item.risk_score >= 50 else ('MEDIUM' if item.risk_score >= 25 else 'LOW')) }}
                 </span>
                 <span class="status-indicator status-{{ item.status|lower }}">
-                    Status: {{ item.status }}
+                    Status: {{ item.status|replace('_', ' ') }}
                 </span>
                 {% if is_incident %}
                 <span class="alert-row-source-tag">📁 Correlated Incident ({{ item.alert_count }} Alerts)</span>
@@ -36,9 +36,25 @@
             </h1>
         </div>
 
+        <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 0.6rem;">
         <div class="score-pill-large" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-color); padding: 0.5rem 1rem; border-radius: var(--radius-control);">
             <span>{{ item.risk_score }}</span>
             <small>/ 100</small>
+        </div>
+        {% if can_triage %}
+        {% set kind = 'incidents' if is_incident else 'alerts' %}
+        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
+            {% if item.status in ('RESOLVED', 'FALSE_POSITIVE') %}
+            <button type="button" class="btn btn-outline btn-xs" onclick="setCaseStatus('{{ kind }}', '{{ item.id }}', 'OPEN')">↩ Reopen</button>
+            {% else %}
+            {% if item.status == 'OPEN' %}
+            <button type="button" class="btn btn-outline btn-xs" onclick="setCaseStatus('{{ kind }}', '{{ item.id }}', 'INVESTIGATING')">Start investigation</button>
+            {% endif %}
+            <button type="button" class="btn btn-outline btn-xs" onclick="setCaseStatus('{{ kind }}', '{{ item.id }}', 'FALSE_POSITIVE')">False positive</button>
+            <button type="button" class="btn btn-primary btn-xs" onclick="setCaseStatus('{{ kind }}', '{{ item.id }}', 'RESOLVED')">✓ Mark resolved</button>
+            {% endif %}
+        </div>
+        {% endif %}
         </div>
     </div>
 </div>
@@ -66,6 +82,10 @@
             {% if is_incident %}
             <div style="font-size: 0.78rem; color: var(--text-faint); margin-top: 0.5rem; font-family: var(--font-mono);">
                 Timeline: {{ item.first_seen.strftime('%Y-%m-%d %H:%M:%S UTC') }} to {{ item.last_seen.strftime('%Y-%m-%d %H:%M:%S UTC') }}
+            </div>
+            {% else %}
+            <div style="font-size: 0.78rem; color: var(--text-faint); margin-top: 0.5rem; font-family: var(--font-mono);">
+                {{ item.score_explanation }}
             </div>
             {% endif %}
         </div>
@@ -110,11 +130,11 @@
             </ul>
         </div>
 
-        {% if is_incident and item.alerts %}
+        {% if is_incident and members %}
         <!-- Member Alerts Table -->
         <div class="table-card">
             <div style="padding: 0.75rem 1rem; border-bottom: 1px solid var(--border-color); font-weight: 600; font-size: 0.82rem;">
-                Correlated Member Alerts ({{ item.alerts|length }})
+                Correlated Member Alerts ({{ members|length }})
             </div>
             <div class="table-wrapper">
                 <table class="data-table">
@@ -123,17 +143,17 @@
                             <th>Timestamp</th>
                             <th>Severity</th>
                             <th>Description</th>
-                            <th>Attacker</th>
+                            <th>Source</th>
                             <th>Target</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% for mem in item.alerts %}
+                        {% for mem in members %}
                         <tr>
-                            <td style="font-family: var(--font-mono); font-size: 0.72rem;">{{ mem.timestamp.strftime('%H:%M:%S') }}</td>
+                            <td style="font-family: var(--font-mono); font-size: 0.72rem;">{{ mem.timestamp.strftime('%m-%d %H:%M:%S') }}</td>
                             <td><span class="badge-sev badge-sev-{{ mem.severity|lower }}">{{ mem.severity }}</span></td>
-                            <td style="font-size: 0.78rem;">{{ mem.description[:60] }}</td>
-                            <td><code>{{ mem.source_ip or 'Local' }}</code></td>
+                            <td style="font-size: 0.78rem;"><a href="/alerts/{{ mem.id }}" style="color: inherit;">{% if (mem.occurrence_count or 1) > 1 %}×{{ mem.occurrence_count }} {% endif %}{{ mem.description|truncate(90) }}</a></td>
+                            <td><code>{{ mem.source_ip or '-' }}</code></td>
                             <td><code>{{ mem.destination_ip or '-' }}</code></td>
                         </tr>
                         {% endfor %}
@@ -153,13 +173,26 @@
                 <tbody>
                     <tr>
                         <td>Source Entity</td>
-                        <td>{{ item.source_ip or 'Local Host' }}</td>
+                        <td>{{ (sources|join(', ') if is_incident else item.source_ip) or 'Not recorded' }}</td>
                     </tr>
                     <tr>
                         <td>Destination</td>
-                        <td>{{ item.destination_ip or '-' }}</td>
+                        <td>{{ (destinations|join(', ') if is_incident else item.destination_ip) or 'Not recorded' }}</td>
                     </tr>
-                    {% if not is_incident %}
+                    {% if is_incident %}
+                    <tr>
+                        <td>Accounts</td>
+                        <td>{{ accounts|join(', ') or 'Not recorded' }}</td>
+                    </tr>
+                    <tr>
+                        <td>Telemetry Tools</td>
+                        <td>{{ tools|join(', ') or 'Not recorded' }}</td>
+                    </tr>
+                    {% else %}
+                    <tr>
+                        <td>Occurrences</td>
+                        <td>{{ item.occurrence_count or 1 }}{% if (item.occurrence_count or 1) > 1 %} ({{ item.first_seen.strftime('%Y-%m-%d %H:%M:%S') }} to {{ item.last_seen.strftime('%H:%M:%S UTC') }}){% endif %}</td>
+                    </tr>
                     <tr>
                         <td>Source Port</td>
                         <td>{{ item.source_port or '-' }}</td>
@@ -187,7 +220,10 @@
                 <h4>Original Telemetry Evidence</h4>
                 <button type="button" class="btn btn-outline btn-xs" onclick="copyPreBlock()">📋 Copy</button>
             </div>
-            <pre class="json-code-block" id="raw-log-block"><code>{{ item.raw_log or '{"info": "Native Host EDR audit finding"}' }}</code></pre>
+            <pre class="json-code-block" id="raw-log-block"><code>{{ evidence or 'Sign in to view the original telemetry.' }}</code></pre>
+            {% if evidence_truncated %}
+            <p style="font-size: 0.76rem; color: var(--text-faint); margin-top: 0.4rem;">{{ evidence_truncated }} more records: open the member alerts to read them.</p>
+            {% endif %}
         </div>
 
         <!-- Back link -->

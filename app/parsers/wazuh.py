@@ -1,7 +1,8 @@
 import json
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from app.parsers.base import BaseParser
+from app.parsers.json_records import load_json_records
 
 logger = logging.getLogger(__name__)
 
@@ -12,46 +13,30 @@ class WazuhParser(BaseParser):
     """
 
     def parse(self, content: str) -> List[Dict[str, Any]]:
-        events = []
-        content = content.strip()
-        if not content:
-            return events
+        events = (self.parse_record(item) for item in load_json_records(content))
+        return [ev for ev in events if ev]
 
-        # Try parsing as whole JSON array or object first
-        try:
-            parsed = json.loads(content)
-            if isinstance(parsed, list):
-                for item in parsed:
-                    if isinstance(item, dict):
-                        events.append(self._extract_fields(item))
-                return events
-            elif isinstance(parsed, dict):
-                events.append(self._extract_fields(parsed))
-                return events
-        except json.JSONDecodeError:
-            # Fall back to line-by-line JSON parsing
-            pass
+    def parse_record(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        # A record with neither a rule nor a log line is not a Wazuh alert
+        if not self._section(item, "rule") and not item.get("full_log"):
+            return None
+        return self._extract_fields(item)
 
-        for line_num, line in enumerate(content.splitlines(), start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-                if isinstance(item, dict):
-                    events.append(self._extract_fields(item))
-            except json.JSONDecodeError as e:
-                logger.warning(f"WazuhParser skipping malformed line {line_num}: {e}")
-
-        return events
+    @staticmethod
+    def _section(item: Dict[str, Any], key: str) -> Dict[str, Any]:
+        """Returns a nested object, tolerating null or unexpected values."""
+        value = item.get(key)
+        return value if isinstance(value, dict) else {}
 
     def _extract_fields(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        rule = item.get("rule", {})
-        data = item.get("data", {})
-        agent = item.get("agent", {})
+        rule = self._section(item, "rule")
+        data = self._section(item, "data")
+        agent = self._section(item, "agent")
+        # Windows endpoints report their fields under data.win.eventdata
+        win_data = self._section(self._section(data, "win"), "eventdata")
 
         # Source / Destination IPs
-        src_ip = data.get("srcip") or data.get("src_ip") or item.get("srcip")
+        src_ip = data.get("srcip") or data.get("src_ip") or item.get("srcip") or win_data.get("ipAddress")
         dst_ip = data.get("dstip") or data.get("dst_ip") or item.get("dstip")
         
         # Source / Destination Ports
@@ -59,16 +44,22 @@ class WazuhParser(BaseParser):
         dst_port = data.get("dstport") or data.get("dst_port")
 
         # Username
-        username = data.get("dstuser") or data.get("srcuser") or data.get("user") or item.get("dstuser")
+        username = data.get("dstuser") or data.get("srcuser") or data.get("user") or item.get("dstuser") or win_data.get("targetUserName")
 
         # Description & Event Type
         description = rule.get("description") or item.get("full_log") or "Wazuh Alert"
         rule_id = str(rule.get("id", ""))
-        groups = rule.get("groups", [])
-        
+        raw_groups = rule.get("groups")
+        if isinstance(raw_groups, str):
+            raw_groups = raw_groups.split(",")
+        groups = [str(g).strip() for g in raw_groups] if isinstance(raw_groups, list) else []
+        is_windows = "win" in data or any(g.startswith("windows") for g in groups)
+
         event_type = "wazuh_alert"
-        if "authentication_failed" in groups or "authentication_failures" in groups or "5710" in rule_id or "5716" in rule_id:
-            event_type = "ssh_authentication_failure"
+        if "authentication_failed" in groups or "authentication_failures" in groups or rule_id in ("5710", "5716"):
+            event_type = "windows_failed_logon" if is_windows else "ssh_authentication_failure"
+        elif "authentication_success" in groups:
+            event_type = "windows_successful_logon" if is_windows else "ssh_login_successful"
         elif "sshd" in groups or "ssh" in groups:
             event_type = "ssh_activity"
         elif "rootcheck" in groups:
@@ -77,14 +68,14 @@ class WazuhParser(BaseParser):
             event_type = "file_integrity_change"
         elif any("scan" in g for g in groups):
             event_type = "network_scan"
-        elif "command" in groups or "powershell" in description.lower():
+        elif "command" in groups or "powershell" in str(description).lower():
             event_type = "suspicious_command"
 
         return {
             "source_type": "Wazuh",
             "timestamp": item.get("timestamp"),
             "event_type": event_type,
-            "description": description,
+            "description": str(description),
             "rule_id": rule_id,
             "rule_level": rule.get("level"),
             "source_ip": src_ip,

@@ -65,6 +65,13 @@ class RiskEngine:
         "suspicious_outbound_connection": 60,
         "firewall_blocked_traffic": 35,
         "network_anomaly": 25,
+        "ssh_activity": 20,
+        "sysmon_create_remote_thread": 75,
+        "sysmon_process_tampering": 75,
+        "sysmon_image_loaded": 15,
+        "sysmon_file_created": 15,
+        "windows_network_share_detailed": 30,
+        "windows_event": 15,
         # Exploits & Web Attacks
         "exploit_attempt": 75,
         "denial_of_service": 65,
@@ -80,6 +87,12 @@ class RiskEngine:
         "wazuh_alert": 30
     }
 
+    # Baselines for severities stated by the reporting tool
+    REPORTED_SEVERITY_BASE: Dict[str, int] = {
+        "critical": 75, "high": 55, "medium": 35, "moderate": 35, "warning": 35,
+        "low": 15, "info": 10, "informational": 10
+    }
+
     @classmethod
     def calculate_risk(
         cls,
@@ -91,7 +104,8 @@ class RiskEngine:
         is_known_attack_signature: bool = False,
         detection_confidence: Optional[float] = None,
         is_privileged_user: bool = False,
-        is_benign_internal_context: bool = False
+        is_benign_internal_context: bool = False,
+        reported_severity: Optional[str] = None
     ) -> Tuple[int, str, Dict[str, Any]]:
         """
         Computes risk score, severity band, and transparent contributing factors.
@@ -127,6 +141,11 @@ class RiskEngine:
                     base = max(base, 25)
             except (ValueError, TypeError):
                 pass
+
+        # Severity supplied by the reporting tool in generic JSON / CSV imports
+        reported_base = cls.REPORTED_SEVERITY_BASE.get(str(reported_severity or "").strip().lower())
+        if reported_base is not None:
+            base = max(base, reported_base) if clean_event in cls.BASE_SEVERITY_MAP else reported_base
 
         # 2. Frequency Modifier (burst / repeated activity)
         try:
@@ -184,6 +203,33 @@ class RiskEngine:
         }
 
         return total_score, severity, breakdown
+
+    FACTOR_LABELS = (
+        ("base_severity", "event type baseline"),
+        ("frequency_modifier", "repeated activity"),
+        ("confidence_modifier", "known attack signature"),
+        ("network_exposure_modifier", "public source address"),
+        ("privilege_modifier", "privileged account"),
+    )
+
+    @classmethod
+    def explain(cls, score: int, factors: Optional[Dict[str, Any]]) -> str:
+        """Turns a stored breakdown into one readable line, e.g. 'Score 75/100 = 45 (event type baseline) + 30 (repeated activity)'."""
+        if not factors or "base_severity" not in factors:
+            return f"Score {score}/100. The breakdown was not recorded for this alert."
+        parts = [f"{factors[key]} ({label})" for key, label in cls.FACTOR_LABELS if factors.get(key)]
+        text = " + ".join(parts) or "0"
+        total = sum(factors.get(key) or 0 for key, _ in cls.FACTOR_LABELS)
+        dampener = factors.get("false_positive_dampener") or 0
+        if dampener:
+            text += f" − {dampener} (routine internal activity)"
+            total -= dampener
+        if total > 100:
+            text += ", capped at 100"
+        events = factors.get("correlated_events") or 0
+        if events > 1:
+            text += f". Raised by incident correlation ({events} related events)"
+        return f"Score {score}/100 = {text}"
 
     @staticmethod
     def get_severity_level(score: int) -> str:

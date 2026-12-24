@@ -2,7 +2,7 @@ import hmac
 import ipaddress
 import urllib.parse
 from enum import Enum
-from typing import Optional
+from typing import Optional, Tuple
 from pydantic import BaseModel
 from fastapi import Request, WebSocket, HTTPException, Security, status, Depends
 from fastapi.security import APIKeyHeader, HTTPBearer, HTTPAuthorizationCredentials
@@ -159,12 +159,17 @@ def require_role(min_role: Role):
         return user
     return role_checker
 
-def is_allowed_origin(origin: Optional[str], host_header: Optional[str] = None) -> bool:
+def is_allowed_origin(
+    origin: Optional[str], host_header: Optional[str] = None, server: Optional[Tuple[str, Optional[int]]] = None
+) -> bool:
     """
     Validates WebSocket origin header against allowed hosts to prevent cross-site WebSocket hijacking (CSWSH).
     Validates scheme, hostname, and port strictly.
     Rejects malformed origins (userinfo, paths, queries, fragments), arbitrary localhost ports,
     and untrusted cross-origins. Does not rely on untrusted Host headers.
+
+    server is the (address, port) the connection was accepted on. It comes from the listening socket, so a page
+    served by this program is recognized on any port the user chose (e.g. --port 9000).
     """
     if origin is None:
         # RFC 6455: Native desktop applications / CLI clients without browser Origin header
@@ -215,7 +220,12 @@ def is_allowed_origin(origin: Optional[str], host_header: Optional[str] = None) 
             except Exception:
                 continue
 
-        # 2. Legitimate localhost / desktop application origins
+        # 2. The page was served by this very server
+        if server and server[1] and scheme == "http" and origin_port == server[1]:
+            if origin_host in ("127.0.0.1", "localhost", "::1") or origin_host == str(server[0]).lower():
+                return True
+
+        # 3. Legitimate localhost / desktop application origins
         if origin_host in ("127.0.0.1", "localhost", "::1"):
             # Permit standard web ports (80, 443, 8080) and launcher dynamic range [8000..8099]
             if origin_port in (80, 443, 8080) or (8000 <= origin_port < 8100):
@@ -239,7 +249,7 @@ async def authenticate_websocket(websocket: WebSocket) -> Optional[User]:
     # Validate WebSocket Origin strictly
     origin = websocket.headers.get("origin")
     host_header = websocket.headers.get("host")
-    if not is_allowed_origin(origin, host_header):
+    if not is_allowed_origin(origin, host_header, server=websocket.scope.get("server")):
         return None
 
     if not settings.AUTH_ENABLED:

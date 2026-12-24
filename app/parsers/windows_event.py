@@ -2,9 +2,10 @@ import re
 import json
 import logging
 import defusedxml.ElementTree as ET
-from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from app.parsers.base import BaseParser
+from app.parsers.json_records import load_json_records
+from app.parsers.timestamps import to_iso_or_original
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,9 @@ class WindowsEventParser(BaseParser):
       - 1102 / 104: Audit/System Log Cleared (Defense Evasion)
       - 1116 / 1117: Windows Defender Malware / Threat Detected
       - 4104: PowerShell Script Block Execution
+
+    Event IDs are only unique per provider. The low Sysmon IDs (1, 3, 7, ...) are interpreted
+    as Sysmon only when the record names Sysmon or does not name a provider at all.
     """
 
     EVENT_ID_MAP = {
@@ -57,6 +61,36 @@ class WindowsEventParser(BaseParser):
         4104: ("powershell_script_block", "PowerShell Script Block Execution")
     }
 
+    SYSMON_EVENT_IDS = frozenset({1, 3, 7, 8, 10, 11, 12, 13, 22, 25})
+
+    SUSPICIOUS_COMMAND_TOKENS = (
+        "-enc", "-encodedcommand", "powershell", "certutil", "mshta", "vssadmin",
+        "mimikatz", "netsh advfirewall", "downloadstring", "downloadfile",
+        "invoke-expression", "-w hidden", "-windowstyle hidden", "wscript",
+        "cscript", "rundll32", "regsvr32", "bitsadmin", "sekurlsa",
+        "msbuild", "wmic", "shadowcopy", "set-mppreference"
+    )
+    SUSPICIOUS_DNS_INDICATORS = (
+        "dynu.net", "duckdns.org", "no-ip.", "ngrok.io", "hopto.org",
+        "zapto.org", "bounceme.net", "c2", "beacon", "tunnel"
+    )
+    UNTRUSTED_PATHS = ("\\users\\public\\", "\\appdata\\local\\temp\\", "\\programdata\\")
+    HIGH_RISK_REMOTE_PORTS = (4444, 1337, 5985, 6667)
+
+    # "Label: value" lines of a rendered event message -> EventData field names
+    MESSAGE_FIELDS = {
+        "Image": "Image", "New Process Name": "Image", "CommandLine": "CommandLine",
+        "Process Command Line": "CommandLine", "ParentImage": "ParentImage",
+        "Creator Process Name": "ParentImage", "TargetObject": "TargetObject",
+        "TargetFilename": "TargetFilename", "SourceImage": "SourceImage",
+        "TargetImage": "TargetImage", "GrantedAccess": "GrantedAccess",
+        "QueryName": "QueryName", "DestinationIp": "DestinationIp",
+        "DestinationPort": "DestinationPort", "SourceIp": "SourceIp",
+        "Source Port": "SourcePort", "SourcePort": "SourcePort", "IpPort": "SourcePort",
+        "Logon Type": "LogonType", "LogonType": "LogonType",
+        "Service Name": "ServiceName", "Service File Name": "ImagePath", "Task Name": "TaskName",
+    }
+
     def parse(self, content: str) -> List[Dict[str, Any]]:
         content = content.strip()
         if not content:
@@ -64,15 +98,13 @@ class WindowsEventParser(BaseParser):
 
         # Try JSON first
         if content.startswith("[") or content.startswith("{"):
-            try:
-                events = self._parse_json(content)
-                if events:
-                    return events
-            except Exception as e:
-                logger.debug(f"JSON parsing attempt failed: {e}")
+            events = [self.parse_record(item) for item in load_json_records(content)]
+            events = [ev for ev in events if ev]
+            if events:
+                return events
 
         # Try XML next
-        if "<Event" in content:
+        if "<event" in content[:4096].lower():
             try:
                 events = self._parse_xml(content)
                 if events:
@@ -83,389 +115,343 @@ class WindowsEventParser(BaseParser):
         # Fallback to Text / Key-Value dump
         return self._parse_text(content)
 
-    def _parse_json(self, content: str) -> List[Dict[str, Any]]:
-        events = []
-        try:
-            data = json.loads(content)
-            items = data if isinstance(data, list) else [data]
-        except json.JSONDecodeError:
-            # Try line by line JSON
-            items = []
-            for line in content.splitlines():
-                line = line.strip()
-                if line:
-                    try:
-                        items.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+    # ------------------------------------------------------------------
+    # JSON
+    # ------------------------------------------------------------------
 
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            ev = self._extract_json_event(item)
-            if ev:
-                events.append(ev)
-        return events
+    @staticmethod
+    def _flatten(item: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalizes evtx_dump ({"Event": {...}}) and Winlogbeat ({"winlog": {...}}) layouts."""
+        def text(value: Any) -> Any:
+            if isinstance(value, dict):
+                attrs = value.get("#attributes") if isinstance(value.get("#attributes"), dict) else value
+                return value.get("#text") or attrs.get("Name") or attrs.get("SystemTime")
+            return value
 
-    def _extract_json_event(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        event_id = item.get("Id") or item.get("EventID") or item.get("id") or item.get("event_id")
-        if not event_id:
-            return None
+        event = item.get("Event")
+        if isinstance(event, dict) and isinstance(event.get("System"), dict):
+            system = event["System"]
+            return {
+                "EventID": text(system.get("EventID")),
+                "Provider": text(system.get("Provider")),
+                "Channel": system.get("Channel"),
+                "TimeCreated": text(system.get("TimeCreated")),
+                "EventData": event.get("EventData") or event.get("UserData"),
+            }
+
+        winlog = item.get("winlog")
+        if isinstance(winlog, dict):
+            return {
+                "EventID": winlog.get("event_id"),
+                "Provider": winlog.get("provider_name"),
+                "Channel": winlog.get("channel"),
+                "TimeCreated": item.get("@timestamp"),
+                "EventData": winlog.get("event_data"),
+                "Message": item.get("message"),
+            }
+        return item
+
+    def parse_record(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Converts one JSON event record, or returns None if it carries no usable event ID."""
+        flat = self._flatten(item)
+        raw_id = next((flat[k] for k in ("Id", "EventID", "EventId", "id", "event_id") if flat.get(k)), None)
         try:
-            event_id = int(event_id)
+            event_id = int(raw_id)
         except (ValueError, TypeError):
             return None
+
+        origin = []
+        for key in ("Provider_Name", "ProviderName", "Provider", "Channel", "LogName"):
+            value = flat.get(key)
+            if isinstance(value, dict):
+                value = value.get("Name")
+            if value:
+                origin.append(str(value))
+
+        data = dict(flat)
+        if isinstance(flat.get("EventData"), dict):
+            data.update(flat["EventData"])
+        aliases = {
+            "source_ip": "SourceIp", "destination_ip": "DestinationIp", "DestinationAddress": "DestinationIp",
+            "source_port": "SourcePort", "destination_port": "DestinationPort",
+        }
+        for alias, field in aliases.items():
+            if data.get(alias) and not data.get(field):
+                data[field] = data[alias]
+        if data.get("username") and not data.get("User"):
+            data["User"] = data["username"]
+
+        msg = flat.get("Message") or flat.get("message") or flat.get("description")
+        msg = msg if isinstance(msg, str) else None
+        return self._build_event(
+            event_id=event_id,
+            origin=" ".join(origin),
+            timestamp=flat.get("TimeCreated") or flat.get("TimeGenerated") or flat.get("timestamp"),
+            data=data,
+            msg=msg,
+            raw_log=msg or json.dumps(item)
+        )
+
+    # ------------------------------------------------------------------
+    # XML
+    # ------------------------------------------------------------------
+
+    def _parse_xml(self, content: str) -> List[Dict[str, Any]]:
+        clean_content = re.sub(r"\sxmlns(?::\w+)?=(?:\"[^\"]+\"|'[^']+')", "", content.strip())
+        try:
+            root = ET.fromstring(clean_content)
+        except ET.ParseError:
+            # wevtutil writes consecutive <Event> elements without a root element
+            body = re.sub(r"<\?xml[^>]*\?>", "", clean_content)
+            try:
+                root = ET.fromstring(f"<Events>{body}</Events>")
+            except Exception:
+                return []
+
+        def child(node, tag):
+            if node is None:
+                return None
+            return next((c for c in node if isinstance(c.tag, str) and c.tag.lower() == tag), None)
+
+        events = []
+        for node in root.iter():
+            if not isinstance(node.tag, str) or node.tag.lower() != "event":
+                continue
+            try:
+                system = child(node, "system")
+                id_el = child(system, "eventid")
+                if id_el is None or not id_el.text:
+                    continue
+
+                provider_el = child(system, "provider")
+                channel_el = child(system, "channel")
+                time_el = child(system, "timecreated")
+                rendering = child(node, "renderinginfo")
+                message_el = child(rendering, "message")
+
+                data = {}
+                event_data = child(node, "eventdata")
+                if event_data is not None:
+                    for d in event_data:
+                        if d.attrib.get("Name"):
+                            data[d.attrib["Name"]] = d.text or ""
+
+                origin = [
+                    provider_el.attrib.get("Name", "") if provider_el is not None else "",
+                    (channel_el.text or "") if channel_el is not None else ""
+                ]
+                events.append(self._build_event(
+                    event_id=int(id_el.text),
+                    origin=" ".join(o for o in origin if o),
+                    timestamp=time_el.attrib.get("SystemTime") if time_el is not None else None,
+                    data=data,
+                    msg=message_el.text if message_el is not None else None,
+                    raw_log=ET.tostring(node, encoding="utf-8").decode("utf-8", errors="replace")
+                ))
+            except Exception as e:
+                logger.debug(f"Failed parsing XML event node: {e}")
+
+        return events
+
+    # ------------------------------------------------------------------
+    # Text
+    # ------------------------------------------------------------------
+
+    def _parse_text(self, content: str) -> List[Dict[str, Any]]:
+        events = []
+        # Split by "Event ID:" or "Log Name:" blocks
+        blocks = re.split(r"(?:\r?\n){2,}(?=\s*(?:Log Name:|Event ID:|Event\[))", content)
+
+        for block in blocks:
+            id_m = re.search(r"Event\s*ID\s*:\s*(\d+)", block, re.IGNORECASE)
+            if not id_m:
+                continue
+            date_m = re.search(r"^\s*Date\s*:\s*([^\r\n]+)", block, re.IGNORECASE | re.MULTILINE)
+            origin = re.findall(r"^\s*(?:Log Name|Source)\s*:[ \t]*(\S[^\r\n]*)", block, re.IGNORECASE | re.MULTILINE)
+            event = self._build_event(
+                event_id=int(id_m.group(1)),
+                origin=" ".join(origin),
+                timestamp=date_m.group(1) if date_m else None,
+                data={},
+                msg=block,
+                raw_log=block,
+                use_message_as_title=False
+            )
+            events.append(event)
+
+        return events
+
+    # ------------------------------------------------------------------
+    # Shared event construction
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _fields_from_message(cls, msg: str) -> Dict[str, str]:
+        """Reads the 'Label: value' lines of a rendered event message."""
+        fields: Dict[str, str] = {}
+        for line in msg.splitlines():
+            label, sep, value = line.strip().partition(":")
+            target = cls.MESSAGE_FIELDS.get(label.strip()) if sep else None
+            value = value.strip()
+            if target and value and value != "-":
+                fields.setdefault(target, value)
+        return fields
+
+    @staticmethod
+    def _username_from_message(msg: str) -> Optional[str]:
+        """
+        Security messages list the reporting subject first and the affected account last,
+        so the last real account name is the one the event is about.
+        """
+        names = re.findall(r"(?:Account Name|Target User Name|User Name|User):[ \t]*([^\s]+)", msg, re.IGNORECASE)
+        names = [n.rstrip(".,;") for n in names]
+        names = [n for n in names if n and n.upper() not in ("-", "SYSTEM", "N/A")]
+        return names[-1] if names else None
+
+    @staticmethod
+    def _clean_ip(value: Any) -> Optional[str]:
+        ip = str(value or "").strip()
+        if ip.lower().startswith("::ffff:"):
+            ip = ip[7:]
+        return None if ip in ("", "-", "::1", "127.0.0.1") else ip
+
+    @staticmethod
+    def _to_int(value: Any) -> Optional[int]:
+        return int(value) if value and str(value).isdigit() else None
+
+    @staticmethod
+    def _first(data: Dict[str, Any], *keys: str) -> Optional[Any]:
+        """First value that is present and not the '-' placeholder used by Windows."""
+        return next((data[k] for k in keys if data.get(k) and str(data[k]).strip() != "-"), None)
+
+    def _build_event(
+        self,
+        event_id: int,
+        origin: str,
+        timestamp: Any,
+        data: Dict[str, Any],
+        msg: Optional[str],
+        raw_log: str,
+        use_message_as_title: bool = True
+    ) -> Dict[str, Any]:
+        """Classifies one event and builds the parsed record. Shared by JSON, XML and text input."""
+        if msg:
+            data = {**self._fields_from_message(msg), **{k: v for k, v in data.items() if v}}
+
+        if origin:
+            is_sysmon = "sysmon" in origin.lower()
+        else:
+            is_sysmon = event_id in self.SYSMON_EVENT_IDS
 
         event_type, default_desc = self.EVENT_ID_MAP.get(
             event_id, ("windows_event", f"Windows Event ID {event_id}")
         )
+        if event_id in self.SYSMON_EVENT_IDS and not is_sysmon:
+            event_type, default_desc = "windows_event", f"Windows Event ID {event_id} ({origin})"
 
-        provider = str(item.get("Provider_Name") or item.get("Provider") or item.get("Channel") or "")
-        is_sysmon = "sysmon" in provider.lower() or event_id in (1, 3, 7, 8, 10, 11, 12, 13, 22, 25)
-        source_type = "Sysmon" if is_sysmon else "Windows_Event"
+        src_ip = self._clean_ip(self._first(data, "IpAddress", "SourceNetworkAddress", "SourceIp"))
+        dst_ip = self._first(data, "DestinationIp")
+        dst_port = self._to_int(data.get("DestinationPort"))
+        username = self._first(data, "TargetUserName", "AccountName", "SubjectUserName", "User")
+        if event_id in (4728, 4732):
+            # TargetUserName is the group here; the affected account is the member
+            username = self._first(data, "MemberName", "SubjectUserName", "TargetUserName")
+        logon_type = data.get("LogonType")
 
-        # Timestamps
-        time_created = item.get("TimeCreated") or item.get("TimeGenerated") or item.get("timestamp")
-        timestamp = self._parse_timestamp(time_created)
-
-        # Message / Details / EventData
-        data = item.get("EventData") if isinstance(item.get("EventData"), dict) else item
-        msg = item.get("Message") or item.get("message") or item.get("description")
-
-        # Extract IP, username, process info from message or dictionary
-        src_ip = data.get("IpAddress") or data.get("SourceNetworkAddress") or data.get("SourceIp") or item.get("source_ip")
-        src_port = data.get("IpPort") or data.get("SourcePort") or item.get("source_port")
-        dst_ip = data.get("DestinationIp") or item.get("destination_ip") or item.get("DestinationAddress")
-        dst_port = data.get("DestinationPort") or item.get("destination_port")
-        username = data.get("TargetUserName") or data.get("AccountName") or data.get("SubjectUserName") or data.get("User") or item.get("username")
-        logon_type = data.get("LogonType") or item.get("LogonType")
-
-        # Extract Sysmon / Process Creation fields
-        image = data.get("Image") or data.get("NewProcessName") or data.get("ProcessName")
-        cmdline = data.get("CommandLine") or data.get("ProcessCommandLine")
-        parent_image = data.get("ParentImage") or data.get("ParentProcessName")
-        target_obj = data.get("TargetObject") or data.get("TargetFilename") or data.get("TargetImage")
-        granted_access = data.get("GrantedAccess")
+        image = self._first(data, "Image", "NewProcessName", "ProcessName")
+        cmdline = self._first(data, "CommandLine", "ProcessCommandLine")
+        parent_image = self._first(data, "ParentImage", "ParentProcessName")
+        target_obj = self._first(data, "TargetObject", "TargetFilename", "TargetImage")
         query_name = data.get("QueryName")
 
-        if not logon_type and isinstance(msg, str):
-            lt_m = re.search(r"(?:Logon Type|LogonType):\s*(\d+)", msg, re.IGNORECASE)
-            if lt_m:
-                logon_type = lt_m.group(1).strip()
+        if msg:
+            if not logon_type:
+                lt_m = re.search(r"(?:Logon Type|LogonType):\s*(\d+)", msg, re.IGNORECASE)
+                logon_type = lt_m.group(1) if lt_m else None
+            if not src_ip:
+                ip_m = re.search(
+                    r"(?:Source Network Address|IP Address|Workstation IP|Client IP|SourceIp):\s*([0-9a-fA-F\.\:]+)",
+                    msg, re.IGNORECASE
+                )
+                src_ip = self._clean_ip(ip_m.group(1).rstrip(".")) if ip_m else None
+            if not username:
+                username = self._username_from_message(msg)
 
-        if not src_ip and isinstance(msg, str):
-            ip_m = re.search(r"(?:Source Network Address|IP Address|Workstation IP|Client IP|SourceIp):\s*([0-9a-fA-F\.\:]+)", msg, re.IGNORECASE)
-            if ip_m:
-                candidate = ip_m.group(1).strip()
-                if candidate not in ("-", "::1"):
-                    src_ip = candidate
-
-        if not username and isinstance(msg, str):
-            user_m = re.search(r"(?:Account Name|Target User Name|User Name|User):\s*([^\s\r\n\t]+)", msg, re.IGNORECASE)
-            if user_m:
-                u = user_m.group(1).strip()
-                if u not in ("-", "SYSTEM", "N/A"):
-                    username = u
-
-        # Classify process creation suspiciousness
-        if event_id in (4688, 1):
+        # Behavioural classification
+        if event_id == 4688 or (is_sysmon and event_id == 1):
             cmd_check = f"{cmdline or ''} {image or ''}".lower()
-            suspicious_tokens = (
-                "-enc", "-encodedcommand", "powershell", "certutil", "mshta", "vssadmin",
-                "mimikatz", "netsh advfirewall", "downloadstring", "downloadfile",
-                "invoke-expression", "-w hidden", "-windowstyle hidden", "wscript",
-                "cscript", "rundll32", "regsvr32", "bitsadmin", "sekurlsa",
-                "msbuild", "wmic", "shadowcopy", "set-mppreference"
-            )
-            if any(t in cmd_check for t in suspicious_tokens):
+            if any(t in cmd_check for t in self.SUSPICIOUS_COMMAND_TOKENS):
                 event_type = "windows_suspicious_process" if event_id == 4688 else "sysmon_suspicious_process"
-        elif event_id == 3:
+        elif is_sysmon and event_id == 3:
             img_lower = str(image or "").lower()
-            dst_port_num = int(dst_port) if dst_port and str(dst_port).isdigit() else None
-            untrusted_paths = ("\\users\\public\\", "\\appdata\\local\\temp\\", "\\programdata\\")
-            is_untrusted_loc = any(p in img_lower for p in untrusted_paths)
-            is_masquerade = ("svchost" in img_lower and "system32" not in img_lower)
-            high_risk_ports = (4444, 1337, 5985, 6667)
-            if (dst_port_num in high_risk_ports) or (is_untrusted_loc and dst_port_num not in (80, 443)) or is_masquerade:
+            is_untrusted_loc = any(p in img_lower for p in self.UNTRUSTED_PATHS)
+            is_masquerade = "svchost" in img_lower and "system32" not in img_lower
+            if (
+                dst_port in self.HIGH_RISK_REMOTE_PORTS
+                or (is_untrusted_loc and dst_port not in (80, 443))
+                or is_masquerade
+            ):
                 event_type = "sysmon_suspicious_network"
-        elif event_id == 22:
-            q_lower = str(query_name or "").lower()
-            suspicious_dns_indicators = (
-                "dynu.net", "duckdns.org", "no-ip.", "ngrok.io", "hopto.org",
-                "zapto.org", "bounceme.net", "c2", "beacon", "tunnel"
-            )
-            if any(ind in q_lower for ind in suspicious_dns_indicators):
+        elif is_sysmon and event_id == 22:
+            if any(ind in str(query_name or "").lower() for ind in self.SUSPICIOUS_DNS_INDICATORS):
                 event_type = "sysmon_suspicious_dns"
 
         # Build clean, informative description
-        first_line = msg.split("\n")[0].strip() if isinstance(msg, str) else default_desc
+        first_line = msg.strip().split("\n")[0].strip() if msg and use_message_as_title else ""
+        title = first_line or default_desc
         prefix = f"[Sysmon Event {event_id}]" if is_sysmon else f"[Event {event_id}]"
 
-        if is_sysmon:
-            if event_id == 1:
-                description = f"{prefix} Process Created: {image or 'Unknown'}"
-                if cmdline:
-                    description += f" - CommandLine: {cmdline}"
-                if parent_image:
-                    description += f" (Parent: {parent_image})"
-            elif event_id == 3:
-                description = f"{prefix} Network Connection: {image or 'Process'} -> {dst_ip or 'Remote'}:{dst_port or 'Port'}"
-            elif event_id == 10:
-                description = f"{prefix} Process Access: {data.get('SourceImage', 'Unknown')} accessed {target_obj or 'Target'} (GrantedAccess: {granted_access or 'Unknown'})"
-            elif event_id == 11:
-                description = f"{prefix} File Created: {target_obj or 'File'} by {image or 'Process'}"
-            elif event_id == 13:
-                description = f"{prefix} Registry Value Set: {target_obj or 'Key'} by {image or 'Process'}"
-            elif event_id == 22:
-                description = f"{prefix} DNS Query: {query_name or 'Domain'} by {image or 'Process'}"
-            else:
-                description = f"{prefix} {first_line}"
-        elif event_id == 4688:
+        if event_id == 4688 or (is_sysmon and event_id == 1):
             description = f"{prefix} Process Created: {image or 'Unknown'}"
             if cmdline:
                 description += f" - CommandLine: {cmdline}"
             if parent_image:
                 description += f" (Parent: {parent_image})"
-            if username:
+            if username and not is_sysmon:
                 description += f" (User: {username})"
+        elif is_sysmon and event_id == 3:
+            description = f"{prefix} Network Connection: {image or 'Process'} -> {dst_ip or 'Remote'}:{dst_port or 'Port'}"
+        elif is_sysmon and event_id == 10:
+            description = (
+                f"{prefix} Process Access: {data.get('SourceImage', 'Unknown')} accessed {target_obj or 'Target'} "
+                f"(GrantedAccess: {data.get('GrantedAccess') or 'Unknown'})"
+            )
+        elif is_sysmon and event_id == 11:
+            description = f"{prefix} File Created: {target_obj or 'File'} by {image or 'Process'}"
+        elif is_sysmon and event_id == 13:
+            description = f"{prefix} Registry Value Set: {target_obj or 'Key'} by {image or 'Process'}"
+        elif is_sysmon and event_id == 22:
+            description = f"{prefix} DNS Query: {query_name or 'Domain'} by {image or 'Process'}"
+        elif is_sysmon:
+            description = f"{prefix} {title}"
         elif event_id == 4624 and str(logon_type) in ("2", "7", "11"):
             description = f"{prefix} Windows Interactive Console Logon (User: {username or 'Unknown'}, LogonType: {logon_type})"
         else:
-            description = f"{prefix} {first_line}"
+            description = f"{prefix} {title}"
+            if event_id == 7045 and data.get("ServiceName") and str(data["ServiceName"]) not in title:
+                description += f" (Service: {data['ServiceName']})"
+            if event_id in (1116, 1117) and data.get("Threat Name") and str(data["Threat Name"]) not in title:
+                description += f": {data['Threat Name']}"
+            if event_id == 4698 and data.get("TaskName") and str(data["TaskName"]) not in title:
+                description += f" (Task: {data['TaskName']})"
             if username:
                 description += f" (User: {username})"
             if src_ip:
                 description += f" from {src_ip}"
 
         return {
-            "source_type": source_type,
-            "timestamp": timestamp,
+            "source_type": "Sysmon" if is_sysmon else "Windows_Event",
+            "timestamp": self._parse_timestamp(timestamp),
             "event_type": event_type,
             "description": description,
             "event_id": event_id,
             "source_ip": src_ip,
             "destination_ip": dst_ip,
-            "source_port": int(src_port) if src_port and str(src_port).isdigit() else None,
-            "destination_port": int(dst_port) if dst_port and str(dst_port).isdigit() else None,
+            "source_port": self._to_int(self._first(data, "IpPort", "SourcePort")),
+            "destination_port": dst_port,
             "username": username,
-            "raw_log": json.dumps(item) if not isinstance(msg, str) else msg
+            "raw_log": raw_log
         }
 
-    def _parse_xml(self, content: str) -> List[Dict[str, Any]]:
-        events = []
-        clean_content = re.sub(r'\sxmlns(?::\w+)?="[^"]+"', '', content.strip())
-        try:
-            root = ET.fromstring(clean_content)
-        except ET.ParseError:
-            try:
-                root = ET.fromstring(f"<Events>{clean_content}</Events>")
-            except Exception:
-                return []
-
-        event_nodes = [e for e in root.iter() if e.tag.lower() == "event"]
-
-        for node in event_nodes:
-            try:
-                system = node.find("System")
-                if system is None:
-                    system = node.find("system")
-
-                event_data = node.find("EventData")
-                if event_data is None:
-                    event_data = node.find("eventdata")
-
-                event_id_el = system.find("EventID") if system is not None else None
-                if event_id_el is None and system is not None:
-                    event_id_el = system.find("eventid")
-
-                event_id = int(event_id_el.text) if event_id_el is not None and event_id_el.text else None
-                if not event_id:
-                    continue
-
-                event_type, default_desc = self.EVENT_ID_MAP.get(
-                    event_id, ("windows_event", f"Windows Event ID {event_id}")
-                )
-
-                provider_el = system.find("Provider") if system is not None else None
-                provider_name = provider_el.attrib.get("Name", "") if provider_el is not None else ""
-                channel_el = system.find("Channel") if system is not None else None
-                channel_name = channel_el.text or "" if channel_el is not None else ""
-
-                is_sysmon = "sysmon" in provider_name.lower() or "sysmon" in channel_name.lower() or event_id in (1, 3, 7, 8, 10, 11, 12, 13, 22, 25)
-                source_type = "Sysmon" if is_sysmon else "Windows_Event"
-
-                time_el = system.find("TimeCreated") if system is not None else None
-                if time_el is None and system is not None:
-                    time_el = system.find("timecreated")
-                time_str = time_el.attrib.get("SystemTime") if time_el is not None else None
-                timestamp = self._parse_timestamp(time_str)
-
-                # Extract Data elements
-                data_dict = {}
-                if event_data is not None:
-                    for d in event_data.findall("Data"):
-                        name = d.attrib.get("Name")
-                        if name:
-                            data_dict[name] = d.text or ""
-
-                username = data_dict.get("TargetUserName") or data_dict.get("AccountName") or data_dict.get("SubjectUserName") or data_dict.get("User")
-                logon_type = data_dict.get("LogonType")
-                src_ip = data_dict.get("IpAddress") or data_dict.get("SourceNetworkAddress") or data_dict.get("SourceIp")
-                if src_ip in ("-", "::1", "127.0.0.1"):
-                    src_ip = None
-                src_port = data_dict.get("IpPort") or data_dict.get("SourcePort")
-                dst_ip = data_dict.get("DestinationIp") or data_dict.get("DestinationAddress")
-                dst_port = data_dict.get("DestinationPort")
-
-                # Sysmon specific fields
-                image = data_dict.get("Image") or data_dict.get("NewProcessName")
-                cmdline = data_dict.get("CommandLine") or data_dict.get("ProcessCommandLine")
-                parent_image = data_dict.get("ParentImage") or data_dict.get("ParentProcessName")
-                target_obj = data_dict.get("TargetObject") or data_dict.get("TargetFilename") or data_dict.get("TargetImage")
-                granted_access = data_dict.get("GrantedAccess")
-                query_name = data_dict.get("QueryName")
-
-                # Classify process creation suspiciousness
-                if event_id in (4688, 1):
-                    cmd_check = f"{cmdline or ''} {image or ''}".lower()
-                    suspicious_tokens = (
-                        "-enc", "-encodedcommand", "powershell", "certutil", "mshta", "vssadmin",
-                        "mimikatz", "netsh advfirewall", "downloadstring", "downloadfile",
-                        "invoke-expression", "-w hidden", "-windowstyle hidden", "wscript",
-                        "cscript", "rundll32", "regsvr32", "bitsadmin", "sekurlsa"
-                    )
-                    if any(t in cmd_check for t in suspicious_tokens):
-                        event_type = "windows_suspicious_process" if event_id == 4688 else "sysmon_suspicious_process"
-                elif event_id == 22:
-                    q_lower = str(query_name or "").lower()
-                    suspicious_dns_indicators = (
-                        "dynu.net", "duckdns.org", "no-ip.", "ngrok.io", "hopto.org",
-                        "zapto.org", "bounceme.net", "c2", "beacon", "tunnel"
-                    )
-                    if any(ind in q_lower for ind in suspicious_dns_indicators):
-                        event_type = "sysmon_suspicious_dns"
-
-                prefix = f"[Sysmon Event {event_id}]" if is_sysmon else f"[Event {event_id}]"
-                if is_sysmon:
-                    if event_id == 1:
-                        desc = f"{prefix} Process Created: {image or 'Unknown'}"
-                        if cmdline:
-                            desc += f" - CommandLine: {cmdline}"
-                        if parent_image:
-                            desc += f" (Parent: {parent_image})"
-                    elif event_id == 3:
-                        desc = f"{prefix} Network Connection: {image or 'Process'} -> {dst_ip or 'Remote'}:{dst_port or 'Port'}"
-                    elif event_id == 10:
-                        desc = f"{prefix} Process Access: {data_dict.get('SourceImage', 'Unknown')} accessed {target_obj or 'Target'} (GrantedAccess: {granted_access or 'Unknown'})"
-                    elif event_id == 11:
-                        desc = f"{prefix} File Created: {target_obj or 'File'} by {image or 'Process'}"
-                    elif event_id == 13:
-                        desc = f"{prefix} Registry Value Set: {target_obj or 'Key'} by {image or 'Process'}"
-                    elif event_id == 22:
-                        desc = f"{prefix} DNS Query: {query_name or 'Domain'} by {image or 'Process'}"
-                    else:
-                        desc = f"{prefix} {default_desc}"
-                elif event_id == 4688:
-                    desc = f"{prefix} Process Created: {image or 'Unknown'}"
-                    if cmdline:
-                        desc += f" - CommandLine: {cmdline}"
-                    if parent_image:
-                        desc += f" (Parent: {parent_image})"
-                    if username:
-                        desc += f" (User: {username})"
-                elif event_id == 4624 and str(logon_type) in ("2", "7", "11"):
-                    desc = f"{prefix} Windows Interactive Console Logon (User: {username or 'Unknown'}, LogonType: {logon_type})"
-                else:
-                    desc = f"{prefix} {default_desc}"
-                    if username:
-                        desc += f" (User: {username})"
-                    if src_ip:
-                        desc += f" from {src_ip}"
-
-                events.append({
-                    "source_type": source_type,
-                    "timestamp": timestamp,
-                    "event_type": event_type,
-                    "description": desc,
-                    "event_id": event_id,
-                    "source_ip": src_ip,
-                    "destination_ip": dst_ip,
-                    "source_port": int(src_port) if src_port and str(src_port).isdigit() else None,
-                    "destination_port": int(dst_port) if dst_port and str(dst_port).isdigit() else None,
-                    "username": username,
-                    "raw_log": ET.tostring(node, encoding="utf-8").decode("utf-8", errors="replace")
-                })
-            except Exception as e:
-                logger.debug(f"Failed parsing XML event node: {e}")
-
-        return events
-
-    def _parse_text(self, content: str) -> List[Dict[str, Any]]:
-        events = []
-        # Split by "Event ID:" or "Log Name:" blocks
-        blocks = re.split(r"(?:\r?\n){2,}(?=Log Name:|Event ID:|Event\[)", content)
-        if len(blocks) == 1:
-            blocks = [content]
-
-        for block in blocks:
-            id_m = re.search(r"Event\s*ID\s*:\s*(\d+)", block, re.IGNORECASE)
-            if not id_m:
-                continue
-
-            event_id = int(id_m.group(1))
-            event_type, default_desc = self.EVENT_ID_MAP.get(
-                event_id, ("windows_event", f"Windows Event ID {event_id}")
-            )
-
-            date_m = re.search(r"Date\s*:\s*([^\r\n]+)", block, re.IGNORECASE)
-            timestamp = self._parse_timestamp(date_m.group(1) if date_m else None)
-
-            ip_m = re.search(r"(?:Source Network Address|IP Address):\s*([0-9a-fA-F\.\:]+)", block, re.IGNORECASE)
-            src_ip = ip_m.group(1).strip() if ip_m else None
-            if src_ip in ("-", "::1", "127.0.0.1"):
-                src_ip = None
-
-            port_m = re.search(r"(?:Source Port|IpPort):\s*(\d+)", block, re.IGNORECASE)
-            src_port = int(port_m.group(1)) if port_m else None
-
-            user_m = re.search(r"(?:Account Name|Target User Name|User):\s*([^\s\r\n\t]+)", block, re.IGNORECASE)
-            username = user_m.group(1).strip() if user_m else None
-            if username in ("-", "N/A", "SYSTEM"):
-                username = None
-
-            events.append({
-                "source_type": "Windows_Event",
-                "timestamp": timestamp,
-                "event_type": event_type,
-                "description": f"[Event {event_id}] {default_desc}" + (f" (User: {username})" if username else ""),
-                "event_id": event_id,
-                "source_ip": src_ip,
-                "destination_ip": None,
-                "source_port": src_port,
-                "destination_port": None,
-                "username": username,
-                "raw_log": block
-            })
-
-        return events
-
     def _parse_timestamp(self, ts_val: Any) -> str:
-        if not ts_val:
-            return datetime.now(timezone.utc).isoformat()
-        ts_str = str(ts_val).strip()
-        try:
-            if ts_str.endswith("Z"):
-                ts_str = ts_str[:-1] + "+00:00"
-            dt = datetime.fromisoformat(ts_str)
-            return dt.astimezone(timezone.utc).isoformat()
-        except Exception:
-            pass
-
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%m/%d/%Y %I:%M:%S %p", "%Y/%m/%d %H:%M:%S"):
-            try:
-                dt = datetime.strptime(ts_str.split(".")[0], fmt)
-                return dt.replace(tzinfo=timezone.utc).isoformat()
-            except Exception:
-                continue
-
-        return datetime.now(timezone.utc).isoformat()
+        return to_iso_or_original(ts_val)

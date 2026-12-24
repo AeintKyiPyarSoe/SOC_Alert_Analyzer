@@ -72,7 +72,7 @@
 <!-- Alerts Table Card -->
 <div class="table-card">
     <div style="padding: 0.85rem 1.25rem; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem; color: var(--text-muted);">
-        <span>Showing <strong>{{ alerts|length }}</strong> recorded alerts</span>
+        <span>Showing <strong>{{ pagination.first }}–{{ pagination.last }}</strong> of <strong>{{ pagination.total }}</strong> recorded alerts</span>
     </div>
 
     {% if alerts %}
@@ -107,7 +107,7 @@
                     <td>
                         <div style="font-weight: 600; color: var(--text-main);">{{ a.event_type }}</div>
                         <div style="font-size: 0.76rem; color: var(--text-muted); max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                            {{ a.description }}
+                            {% if (a.occurrence_count or 1) > 1 %}<strong title="First seen {{ a.first_seen }}, last seen {{ a.last_seen }}">×{{ a.occurrence_count }}</strong> {% endif %}{{ a.description }}
                         </div>
                     </td>
                     <td>
@@ -125,7 +125,7 @@
                         {% endif %}
                     </td>
                     <td>
-                        <span class="status-indicator status-{{ a.status|lower }}">{{ a.status }}</span>
+                        <span class="status-indicator status-{{ a.status|lower }}">{{ a.status|replace('_', ' ') }}</span>
                     </td>
                     <td>
                         <a href="/alerts/{{ a.id }}" class="btn btn-outline btn-xs">Investigate →</a>
@@ -142,4 +142,11 @@
     </div>
     {% endif %}
 </div>
+{% if pagination.previous_url or pagination.next_url %}
+<nav aria-label="Pages" style="display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-top: 1rem; font-size: 0.8rem; color: var(--text-muted);">
+    {% if pagination.previous_url %}<a href="{{ pagination.previous_url }}" class="btn btn-outline btn-sm" rel="prev">← Previous</a>{% else %}<span></span>{% endif %}
+    <span>{{ pagination.first }}–{{ pagination.last }} of {{ pagination.total }}</span>
+    {% if pagination.next_url %}<a href="{{ pagination.next_url }}" class="btn btn-outline btn-sm" rel="next">Next →</a>{% else %}<span></span>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

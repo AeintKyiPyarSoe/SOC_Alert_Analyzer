@@ -1,8 +1,9 @@
 import re
 import json
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from app.parsers.base import BaseParser
+from app.parsers.json_records import load_json_records
 
 logger = logging.getLogger(__name__)
 
@@ -13,53 +14,22 @@ class SuricataParser(BaseParser):
     """
 
     def parse(self, content: str) -> List[Dict[str, Any]]:
-        events = []
-        content = content.strip()
-        if not content:
-            return events
+        events = (self.parse_record(item) for item in load_json_records(content))
+        return [ev for ev in events if ev]
 
-        # Try parsing as whole JSON list/dict first
-        try:
-            parsed = json.loads(content)
-            if isinstance(parsed, list):
-                for item in parsed:
-                    if isinstance(item, dict):
-                        ev = self._extract_event(item)
-                        if ev:
-                            events.append(ev)
-                return events
-            elif isinstance(parsed, dict):
-                ev = self._extract_event(parsed)
-                if ev:
-                    events.append(ev)
-                return events
-        except json.JSONDecodeError:
-            pass
+    def parse_record(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return self._extract_event(item)
 
-        # Parse line by line (typical EVE JSONL format)
-        for line_num, line in enumerate(content.splitlines(), start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-                if isinstance(item, dict):
-                    ev = self._extract_event(item)
-                    if ev:
-                        events.append(ev)
-            except json.JSONDecodeError as e:
-                logger.warning(f"SuricataParser skipping malformed line {line_num}: {e}")
-
-        return events
-
-    def _extract_event(self, item: Dict[str, Any]) -> Dict[str, Any]:
+    def _extract_event(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         alert = item.get("alert")
+        if not isinstance(alert, dict):
+            alert = None
         # If it's an EVE record, process if alert dict exists or event_type is 'alert'
         if not alert and item.get("event_type") != "alert":
             return None
 
         alert = alert or {}
-        signature = alert.get("signature") or "Suricata Network Alert"
+        signature = str(alert.get("signature") or "Suricata Network Alert")
         signature_id = alert.get("signature_id")
         suricata_severity = alert.get("severity")  # In Suricata: 1=High, 2=Med, 3=Low, 4=Info
 

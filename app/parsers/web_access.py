@@ -1,9 +1,9 @@
 import re
 import urllib.parse
 import logging
-from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from app.parsers.base import BaseParser
+from app.parsers.timestamps import to_iso_or_original
 
 logger = logging.getLogger(__name__)
 
@@ -12,6 +12,7 @@ class WebAccessParser(BaseParser):
     Parser for Web Server Access Logs (Apache, Nginx, IIS).
     Supports NCSA Common Log Format (CLF) and Combined Log Format:
       IP - - [DD/Mon/YYYY:HH:MM:SS +ZZZZ] "METHOD /path HTTP/1.1" STATUS BYTES "REFERER" "USER_AGENT"
+    and the W3C Extended Log Format written by IIS (columns taken from the #Fields header).
     
     Detects real-world web application attack patterns:
       - SQL Injection (UNION SELECT, OR 1=1, benchmark, sleep)
@@ -22,14 +23,25 @@ class WebAccessParser(BaseParser):
     """
 
     LOG_PATTERN = re.compile(
-        r'^(?P<ip>\S+)\s+\S+\s+(?P<user>\S+)\s+\[(?P<ts>[^\]]+)\]\s+"(?P<method>[A-Z]+)\s+(?P<uri>\S+)(?:\s+HTTP/\d\.\d)?"\s+(?P<status>\d{3})\s+(?P<bytes>\S+)(?:\s+"(?P<referrer>[^"]*)"\s+"(?P<user_agent>[^"]*)")?'
+        r'^(?P<ip>\S+)\s+\S+\s+(?P<user>\S+)\s+\[(?P<ts>[^\]]+)\]\s+"(?P<method>[A-Z]+)\s+(?P<uri>.+?)(?:\s+HTTP/\d(?:\.\d)?)?"\s+(?P<status>\d{3})\s+(?P<bytes>\S+)(?:\s+"(?P<referrer>[^"]*)"\s+"(?P<user_agent>[^"]*)")?'
     )
 
-    # Attack Detection Signatures
+    # Attack Detection Signatures. SQL keywords must appear in SQL syntax: hyphens, comments
+    # or the word "select" on their own are normal in URLs and search terms.
     SQLI_PATTERN = re.compile(
-        r"(?:union\s+(?:all\s+)?select|select\s+.*from|or\s+['\"0-9]+=['\"0-9]+|'\s*or\s+'|waitfor\s+delay|information_schema|benchmark\s*\(|sleep\s*\(|--|/\*|char\(|concat\()",
+        r"(?:\bunion\s+(?:all\s+|distinct\s+)?select\b"
+        r"|\bselect\s+(?:\*|[\w.]+\s*,|[\w.@]+\s*\(|[\w.]+\s+from\s+\w+\s*(?:--|;|\bwhere\b|\blimit\b|$|&))"
+        r"|\b(?:or|and)\s+['\"(]*\d+['\")]*\s*=\s*['\"(]*\d+"
+        r"|['\"]\s*(?:or|and)\s+['\"]"
+        r"|;\s*(?:drop|insert|update|delete|alter|exec)\b"
+        r"|=[^&]*['\"\d)]\s*--\s*(?:$|&)"
+        r"|'\s*(?:--|#|;)"
+        r"|\bwaitfor\s+delay\b|\binformation_schema\b|\bxp_cmdshell\b"
+        r"|\b(?:benchmark|sleep|pg_sleep|extractvalue|updatexml|group_concat)\s*\("
+        r"|\b(?:char|concat)\s*\(\s*(?:\d|0x))",
         re.IGNORECASE
     )
+    SQL_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
     XSS_PATTERN = re.compile(
         r"(?:<script|script>|javascript:|onerror\s*=|onload\s*=|alert\s*\(|document\.cookie|<img\s+src=|<svg\s+onload=)",
@@ -42,7 +54,7 @@ class WebAccessParser(BaseParser):
     )
 
     SHELL_PATTERN = re.compile(
-        r"(?:shell\.php|c99\.php|r57\.php|cmd\.(?:php|jsp|asp)|eval-stdin\.php|\.env|actuator/gateway|boaform|solr/admin)",
+        r"(?:shell\.php|c99\.php|r57\.php|cmd\.(?:php|jsp|asp)|eval-stdin\.php|\.env\b|actuator/gateway|boaform|solr/admin)",
         re.IGNORECASE
     )
 
@@ -53,95 +65,116 @@ class WebAccessParser(BaseParser):
 
     def parse(self, content: str) -> List[Dict[str, Any]]:
         events = []
-        if not content:
-            return events
+        w3c_fields: List[str] = []
 
-        for line_num, line in enumerate(content.splitlines(), start=1):
-            line = line.strip()
-            if not line or line.startswith("#"):
+        for raw_line in (content or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                if line.lower().startswith("#fields:"):
+                    w3c_fields = line.split(":", 1)[1].lower().split()
                 continue
 
-            m = self.LOG_PATTERN.search(line)
-            if not m:
-                # Check if JSON line (e.g. JSON-formatted Nginx/Caddy logs)
-                continue
-
-            ip = m.group("ip")
-            ts_str = m.group("ts")
-            method = m.group("method")
-            raw_uri = m.group("uri")
-            status_code = int(m.group("status"))
-            user_agent = m.group("user_agent") or ""
-            username = m.group("user")
-            if username == "-":
-                username = None
-
-            # URL decode the URI
-            try:
-                decoded_uri = urllib.parse.unquote(raw_uri)
-            except Exception:
-                decoded_uri = raw_uri
-
-            full_req = f"{method} {decoded_uri}"
-            timestamp = self._parse_timestamp(ts_str)
-
-            # Analyze for attacks
-            attack_detected = None
-            description = None
-
-            if self.SQLI_PATTERN.search(decoded_uri):
-                attack_detected = "web_sql_injection"
-                description = f"SQL Injection probe detected in HTTP {method} request: '{decoded_uri[:80]}'"
-            elif self.XSS_PATTERN.search(decoded_uri):
-                attack_detected = "web_xss_attempt"
-                description = f"Cross-Site Scripting (XSS) payload in HTTP {method} request: '{decoded_uri[:80]}'"
-            elif self.TRAVERSAL_PATTERN.search(decoded_uri):
-                attack_detected = "web_path_traversal"
-                description = f"Directory Traversal / LFI probe detected in path: '{decoded_uri[:80]}'"
-            elif self.SHELL_PATTERN.search(decoded_uri):
-                attack_detected = "web_shell_probe"
-                description = f"Web Shell / Vulnerable Endpoint probe for: '{decoded_uri[:80]}'"
-            elif any(scanner in user_agent.lower() for scanner in self.SCANNER_AGENTS):
-                scanner_name = next(s for s in self.SCANNER_AGENTS if s in user_agent.lower())
-                attack_detected = "web_scanner_activity"
-                description = f"Automated vulnerability scanner '{scanner_name}' detected targeting '{decoded_uri[:60]}'"
-            elif status_code in (401, 403):
-                # Unauthorized probe
-                if any(kw in decoded_uri.lower() for kw in [".git", "admin", "backup", "config", "phpmyadmin", ".env"]):
-                    attack_detected = "web_reconnaissance"
-                    description = f"HTTP {status_code} Access Denied to sensitive resource: '{decoded_uri[:70]}'"
-
-            # If an attack or high-interest event was detected, create an alert
-            if attack_detected:
-                events.append({
-                    "source_type": "Web_Access",
-                    "timestamp": timestamp,
-                    "event_type": attack_detected,
-                    "description": description,
-                    "source_ip": ip,
-                    "destination_ip": None,
-                    "source_port": None,
-                    "destination_port": 80 if status_code != 443 else 443,
-                    "username": username,
-                    "raw_log": line
-                })
+            request = self._read_w3c(line, w3c_fields) if w3c_fields else self._read_clf(line)
+            event = self._analyze(request, line) if request else None
+            if event:
+                events.append(event)
 
         return events
 
+    def _read_clf(self, line: str) -> Optional[Dict[str, Any]]:
+        m = self.LOG_PATTERN.search(line)
+        if not m:
+            return None
+        return {
+            "ip": m.group("ip"),
+            "timestamp": m.group("ts"),
+            "method": m.group("method"),
+            "uri": m.group("uri"),
+            "status": int(m.group("status")),
+            "user_agent": m.group("user_agent") or "",
+            "username": m.group("user"),
+        }
+
+    def _read_w3c(self, line: str, fields: List[str]) -> Optional[Dict[str, Any]]:
+        values = line.split()
+        if len(values) != len(fields):
+            return None
+        row = {k: (None if v == "-" else v) for k, v in zip(fields, values)}
+        uri = row.get("cs-uri-stem")
+        if not uri:
+            return None
+        if row.get("cs-uri-query"):
+            uri = f"{uri}?{row['cs-uri-query']}"
+        status = row.get("sc-status") or ""
+        return {
+            "ip": row.get("c-ip"),
+            "timestamp": f"{row.get('date') or ''} {row.get('time') or ''}".strip(),
+            "method": row.get("cs-method") or "GET",
+            "uri": uri,
+            "status": int(status) if status.isdigit() else 0,
+            "user_agent": (row.get("cs(user-agent)") or "").replace("+", " "),
+            "username": row.get("cs-username"),
+            "destination_ip": row.get("s-ip"),
+            "destination_port": row.get("s-port"),
+        }
+
+    def _analyze(self, request: Dict[str, Any], line: str) -> Optional[Dict[str, Any]]:
+        """Returns an alert when the request matches an attack pattern, otherwise None."""
+        raw_uri = request["uri"]
+        decoded_uri = urllib.parse.unquote(raw_uri)
+        # '+' encodes a space in query strings; a second pass exposes double encoding
+        fully_decoded = urllib.parse.unquote_plus(urllib.parse.unquote_plus(raw_uri))
+        candidates = (decoded_uri, fully_decoded)
+
+        def matches(pattern: re.Pattern) -> bool:
+            return any(pattern.search(c) for c in candidates)
+
+        method = request["method"]
+        status_code = request["status"]
+        agent = request["user_agent"].lower()
+
+        if matches(self.SQLI_PATTERN) or self.SQLI_PATTERN.search(self.SQL_COMMENT.sub(" ", fully_decoded)):
+            attack = "web_sql_injection"
+            description = f"SQL Injection probe detected in HTTP {method} request: '{decoded_uri[:80]}'"
+        elif matches(self.XSS_PATTERN):
+            attack = "web_xss_attempt"
+            description = f"Cross-Site Scripting (XSS) payload in HTTP {method} request: '{decoded_uri[:80]}'"
+        elif matches(self.TRAVERSAL_PATTERN):
+            attack = "web_path_traversal"
+            description = f"Directory Traversal / LFI probe detected in path: '{decoded_uri[:80]}'"
+        elif matches(self.SHELL_PATTERN):
+            attack = "web_shell_probe"
+            description = f"Web Shell / Vulnerable Endpoint probe for: '{decoded_uri[:80]}'"
+        elif any(scanner in agent for scanner in self.SCANNER_AGENTS):
+            scanner_name = next(s for s in self.SCANNER_AGENTS if s in agent)
+            attack = "web_scanner_activity"
+            description = f"Automated vulnerability scanner '{scanner_name}' detected targeting '{decoded_uri[:60]}'"
+        elif status_code in (401, 403) and any(
+            kw in decoded_uri.lower() for kw in (".git", "admin", "backup", "config", "phpmyadmin", ".env")
+        ):
+            attack = "web_reconnaissance"
+            description = f"HTTP {status_code} Access Denied to sensitive resource: '{decoded_uri[:70]}'"
+        else:
+            return None
+
+        username = request.get("username")
+        port = request.get("destination_port")
+        return {
+            "source_type": "Web_Access",
+            "timestamp": self._parse_timestamp(request["timestamp"]),
+            "event_type": attack,
+            "description": description,
+            "source_ip": request["ip"],
+            "destination_ip": request.get("destination_ip"),
+            "source_port": None,
+            # Common/combined logs do not record the server port
+            "destination_port": int(port) if port and port.isdigit() else None,
+            "username": None if username == "-" else username,
+            "raw_log": line
+        }
+
     def _parse_timestamp(self, ts_str: str) -> str:
         """Parses web server timestamp like '10/Oct/2026:13:55:36 +0000'."""
-        try:
-            # e.g. 10/Oct/2026:13:55:36 +0000
-            dt = datetime.strptime(ts_str, "%d/%b/%Y:%H:%M:%S %z")
-            return dt.astimezone(timezone.utc).isoformat()
-        except Exception:
-            pass
-
-        try:
-            clean_ts = ts_str.split(" ")[0]
-            dt = datetime.strptime(clean_ts, "%d/%b/%Y:%H:%M:%S")
-            return dt.replace(tzinfo=timezone.utc).isoformat()
-        except Exception:
-            pass
-
-        return datetime.now(timezone.utc).isoformat()
+        return to_iso_or_original(ts_str)

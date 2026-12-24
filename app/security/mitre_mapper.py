@@ -403,7 +403,7 @@ class MitreMapper:
             "set-mppreference" in desc or "disablerealtime" in desc or "exclusionpath" in desc or "tamperprotection" in desc or
             "windefend" in desc):
             return "T1562.001"
-        if "shadowcopy delete" in desc or "delete shadows" in desc or "wbadmin delete" in desc or ("wmic" in desc and "shadowcopy" in desc):
+        if "inhibit_system_recovery" in event or "shadowcopy delete" in desc or "delete shadows" in desc or "wbadmin delete" in desc or ("wmic" in desc and "shadowcopy" in desc):
             return "T1490"
         if "masqueraded_process" in event or "masquerad" in desc:
             return "T1036"

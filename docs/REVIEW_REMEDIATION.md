@@ -335,7 +335,7 @@ Version 1.2.10 addresses critical verification, detection evaluation integrity, 
    - Preserved valid benign mappings; ordinary PowerShell commands and routine interactive logons (`LogonType: 2`) are not classified as adversary activity.
    - Added regression test suite (`tests/test_endpoint_attack_evaluation.py`) proving prediction independence from label and technique flipping, graceful empty/malformed record handling, and explicit reporting of mismatches.
 2. **Passive Network Exposure Accuracy & Defensive Posture**:
-   - Enhanced `HostSecuritySensor.assess_socket_reachability` to inspect specific local firewall rules (`inspect_port_firewall_rule`) via `netsh advfirewall` where supported.
+   - Enhanced `HostSecuritySensor.assess_socket_reachability` to inspect specific local firewall rules (`inspect_port_firewall_rule`) via `netsh advfirewall` where supported (read from the registry since v1.2.17).
    - Disassociated listening socket posture findings from ATT&CK `T1046` (Adversary Network Service Discovery), correctly identifying listening sockets as host attack surface exposure rather than active scanning tools.
    - Added explicit confidence ratings (`HIGH`, `MEDIUM`, `LOW`) and reachability metadata (`reachability_type="INFERRED_PASSIVE"`).
    - Provided tailored remediation guidance for high-risk ports such as SMB 445 bound to non-loopback interfaces.

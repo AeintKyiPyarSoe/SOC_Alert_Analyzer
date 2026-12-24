@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 class AlertBase(BaseModel):
@@ -17,6 +17,7 @@ class AlertBase(BaseModel):
     username: Optional[str] = None
     severity: str = "MEDIUM"
     risk_score: int = Field(default=0, ge=0, le=100)
+    risk_factors: Optional[Dict[str, Any]] = None
     mitre_technique: Optional[str] = None
     status: str = "OPEN"
     raw_log: Optional[str] = None
@@ -33,6 +34,7 @@ class AlertStatusUpdate(BaseModel):
 class AlertResponse(AlertBase):
     id: uuid.UUID
     created_at: datetime
+    score_explanation: str = ""
 
     model_config = ConfigDict(from_attributes=True)
 

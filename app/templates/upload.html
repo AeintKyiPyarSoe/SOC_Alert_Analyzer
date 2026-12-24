@@ -40,8 +40,8 @@
             <div style="border: 2px dashed var(--border-color); border-radius: var(--radius-control); padding: 2.5rem 1.5rem; text-align: center; margin-bottom: 1.25rem; background: var(--bg-input); cursor: pointer;" onclick="document.getElementById('log-file-input').click()">
                 <div style="font-size: 2rem; margin-bottom: 0.5rem;">📥</div>
                 <h3 style="font-size: 1rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Choose Log File to Analyze</h3>
-                <p style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.85rem;">Supports .json, .jsonl, .xml, .log, .csv, .eve, .txt (up to 50 MB)</p>
-                <input type="file" id="log-file-input" name="file" accept=".json,.jsonl,.log,.txt,.eve,.xml,.csv" style="display: none;" required>
+                <p style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.85rem;">Supports .json, .jsonl, .ndjson, .xml, .log, .csv, .eve, .txt (up to {{ max_upload_mb }} MB)</p>
+                <input type="file" id="log-file-input" name="file" accept=".json,.jsonl,.ndjson,.log,.txt,.eve,.xml,.csv" style="display: none;" required>
                 <button type="button" class="btn btn-outline btn-sm">Browse Files</button>
                 <div id="file-chosen-name" style="margin-top: 0.5rem; font-family: var(--font-mono); font-size: 0.78rem; color: var(--accent-mint);"></div>
             </div>
@@ -57,9 +57,10 @@
                     <option value="suricata">Suricata EVE JSON</option>
                     <option value="windows">Windows Event Logs (XML, JSON, or Text)</option>
                     <option value="web">Web Server Access Logs (Apache / Nginx / IIS)</option>
-                    <option value="firewall">Firewall Logs (Windows Firewall / iptables)</option>
+                    <option value="firewall">Firewall Logs (Windows Firewall / iptables / UFW / pfSense)</option>
                     <option value="linux_auth">Linux Authentication Logs (/var/log/auth.log)</option>
                     <option value="generic">Generic Security Alerts (CSV / JSON)</option>
+                    <option value="mixed">Mixed JSON (several tools in one file)</option>
                 </select>
             </div>
 
@@ -164,9 +165,9 @@
                 statusBox.style.color = 'var(--accent-mint)';
                 statusBox.innerHTML = `
                     <h4 style="margin-bottom: 4px;">✅ Ingestion Complete!</h4>
-                    <p style="color: var(--text-main); margin-bottom: 6px;">${data.message}</p>
+                    <p style="color: var(--text-main); margin-bottom: 6px;">${escapeHtml(data.message)}</p>
                     <p style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 10px;">
-                        Alerts Normalized: <strong>${data.alerts_count}</strong> | Incidents Correlated: <strong>${data.incidents_created}</strong>
+                        Events Processed: <strong>${Number(data.alerts_count)}</strong> | New Alerts: <strong>${Number(data.unique_alerts)}</strong> | Incidents: <strong>${Number(data.incidents_created)}</strong>
                     </p>
                     <div style="display: flex; gap: 8px;">
                         <a href="/" class="btn btn-sm btn-primary">Go to Workbench →</a>
@@ -179,13 +180,14 @@
                 statusBox.style.background = 'var(--color-critical-bg)';
                 statusBox.style.border = '1px solid var(--color-critical-border)';
                 statusBox.style.color = 'var(--color-critical)';
-                statusBox.innerHTML = `<strong>❌ Upload Failed:</strong> ${data.detail || 'An error occurred.'}`;
+                statusBox.innerHTML = `<strong>❌ Upload Failed:</strong> ${escapeHtml(typeof data.detail === 'string' ? data.detail : 'An error occurred.')}`;
+                if (resp.status === 401) openAuthModal();
             }
         } catch (err) {
             statusBox.style.background = 'var(--color-critical-bg)';
             statusBox.style.border = '1px solid var(--color-critical-border)';
             statusBox.style.color = 'var(--color-critical)';
-            statusBox.innerHTML = `<strong>❌ Error:</strong> ${err.message}`;
+            statusBox.innerHTML = `<strong>❌ Error:</strong> ${escapeHtml(err.message)}`;
         } finally {
             submitBtn.disabled = false;
         }
@@ -201,10 +203,11 @@
             });
             const data = await resp.json();
             if (resp.ok) {
-                showToast(`Loaded ${data.alerts_count} alerts!`);
+                showToast(data.message);
                 setTimeout(() => window.location.href = '/', 1000);
             } else {
                 showToast(`Failed: ${data.detail || 'Error loading sample'}`);
+                if (resp.status === 401) openAuthModal();
             }
         } catch (err) {
             showToast(`Error: ${err.message}`);
