@@ -132,9 +132,9 @@ The behavioral detection engine is empirically evaluated using both development 
    Download `SOC_Alert_Analyzer.exe` and `SHA256SUMS.txt` from the [Latest Release](https://github.com/AeintKyiPyarSoe/SOC_Alert_Analyzer/releases).
 
 2. **Verify Cryptographic SHA-256 Integrity**:
-   Verify the downloaded binary against the official checksum before running. The authoritative digest for the verified Windows standalone executable (56,781,155 bytes) is:
+   Verify the downloaded binary against the official checksum before running. The authoritative digest for the verified Windows standalone executable (25,358,636 bytes) is:
    ```text
-   488dfc9696e5c40b24992f170f5a79f52cc9f1b6ad115d44362db988d35c9d5a  SOC_Alert_Analyzer.exe
+   d74f618c830be26efedac6294f7b94605f0eed0cde9ea8b557690baa15249f5e  SOC_Alert_Analyzer.exe
    ```
 
    * **Method 1: Windows PowerShell**

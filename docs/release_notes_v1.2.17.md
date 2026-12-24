@@ -2,8 +2,8 @@
 
 **Release Tag:** [v1.2.17](https://github.com/AeintKyiPyarSoe/SOC_Alert_Analyzer/releases/tag/v1.2.17)  
 **Release Date:** December 25, 2026  
-**Authoritative Binary SHA-256 (GitHub Actions Runner):** `488dfc9696e5c40b24992f170f5a79f52cc9f1b6ad115d44362db988d35c9d5a`  
-**Standalone EXE Size (Runner):** 56,781,155 bytes  
+**Authoritative Binary SHA-256 (GitHub Actions Runner):** `d74f618c830be26efedac6294f7b94605f0eed0cde9ea8b557690baa15249f5e`  
+**Standalone EXE Size (Runner):** 25,358,636 bytes  
 **Test Suite Status:** 464 passed, 0 skipped, 0 failed (Windows 11 / Python 3.13, 89% coverage)  
 **Executable Tests:** lifecycle tests A-G and WebSocket/security tests A-N passed  
 
