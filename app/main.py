@@ -15,20 +15,16 @@ from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, or_, func
+from sqlalchemy import desc, or_
 
 from app.config import settings
 from app.database.connection import init_db, get_db, SessionLocal
 from app.models.alert import Alert
-from app.models.incident import Incident
+from app.models.incident import Incident, demo_only_incident_filter, is_demo_only_incident
 from app.api.routes import router as api_router
 from app.security.remediation import get_remediation_guidance
 from app.security.mitre_mapper import MitreMapper
-from app.parsers.wazuh import WazuhParser
-from app.parsers.suricata import SuricataParser
-from app.parsers.linux_auth import LinuxAuthParser
-from app.security.normalizer import AlertNormalizer
-from app.security.correlator import IncidentCorrelator
+from app.security.stats import dashboard_stats, visible_alerts, visible_incidents
 from app.security.stream import stream_manager
 from app.security.host_sensor import host_sensor, real_host_monitor_loop
 from app.security.simulator import live_threat_simulator_loop
@@ -53,6 +49,7 @@ def initial_host_baseline():
         if db.query(Alert).count() == 0:
             host_sensor.run_full_audit(db)
     except Exception as e:
+        logger.warning(f"Initial host audit failed: {e}")
         db.rollback()
     finally:
         db.close()
@@ -136,6 +133,30 @@ def versioned_static(asset_rel_path: str) -> str:
     fp = get_asset_fingerprint(clean)
     return f"/static/{clean}?v={fp}"
 
+DEFAULT_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: https:; "
+    "connect-src 'self' ws: wss:; "
+    "font-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none';"
+)
+
+# FastAPI's Swagger UI and ReDoc pages load their scripts from a CDN. Only those two pages may.
+API_DOCS_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: https:; "
+    "connect-src 'self'; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "frame-ancestors 'none';"
+)
+
 # Defensive Security Headers Middleware
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
@@ -144,18 +165,10 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline'; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: https:; "
-        "connect-src 'self' ws: wss:; "
-        "font-src 'self'; "
-        "object-src 'none'; "
-        "frame-ancestors 'none';"
-    )
-
     path = request.url.path
+    is_api_docs = path in (app.docs_url, app.redoc_url)
+    response.headers["Content-Security-Policy"] = API_DOCS_CSP if is_api_docs else DEFAULT_CSP
+
     if path.startswith("/static/"):
         # For fingerprinted static assets: allow caching with revalidation
         response.headers.setdefault("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600")
@@ -208,6 +221,31 @@ async def websocket_threats_endpoint(websocket: WebSocket):
 # Web UI Endpoints
 # -------------------------------------------------------------
 
+# Number of member records printed on the incident page
+INCIDENT_EVIDENCE_LIMIT = 20
+
+
+def is_guest_user(user: User) -> bool:
+    return user.username in ("anonymous", "demo_viewer")
+
+
+def can_triage(user: User) -> bool:
+    return not is_guest_user(user) and user.role in (Role.ANALYST, Role.ADMIN)
+
+
+def build_pagination(request: Request, total: int, limit: int, offset: int, shown: int) -> dict:
+    """Result range and previous/next links that keep the active filters."""
+    def url(new_offset: int) -> str:
+        return str(request.url.include_query_params(limit=limit, offset=new_offset).replace(scheme="", netloc=""))
+
+    return {
+        "total": total,
+        "first": offset + 1 if shown else 0,
+        "last": offset + shown,
+        "previous_url": url(max(0, offset - limit)) if offset > 0 else None,
+        "next_url": url(offset + limit) if offset + shown < total else None,
+    }
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard_view(
     request: Request,
@@ -218,29 +256,6 @@ def dashboard_view(
     is_guest = user.username in ("anonymous", "demo_viewer")
 
     if is_guest:
-        # In unauthenticated guest mode, strictly isolate genuine telemetry
-        alerts_q = db.query(Alert).filter(Alert.telemetry_origin == "SIMULATED_DEMO")
-        incidents_q = db.query(Incident).filter(~Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO"))
-        alerts = alerts_q.order_by(desc(Alert.timestamp)).limit(100).all()
-        incidents = incidents_q.order_by(desc(Incident.risk_score), desc(Incident.last_seen)).limit(50).all()
-
-        total_alerts = alerts_q.count()
-        total_incidents = incidents_q.count()
-        sev_counts = dict(alerts_q.with_entities(Alert.severity, func.count(Alert.id)).group_by(Alert.severity).all())
-        status_counts = dict(alerts_q.with_entities(Alert.status, func.count(Alert.id)).group_by(Alert.status).all())
-
-        stats = {
-            "total_alerts": total_alerts,
-            "critical_count": sev_counts.get("CRITICAL", 0),
-            "high_count": sev_counts.get("HIGH", 0),
-            "medium_count": sev_counts.get("MEDIUM", 0),
-            "low_count": sev_counts.get("LOW", 0),
-            "open_count": status_counts.get("OPEN", 0),
-            "investigating_count": status_counts.get("INVESTIGATING", 0),
-            "resolved_count": status_counts.get("RESOLVED", 0),
-            "total_incidents": total_incidents
-        }
-
         # Do not expose internal host infrastructure details to unauthenticated visitors
         host_info = {
             "os": "Protected Host",
@@ -254,34 +269,19 @@ def dashboard_view(
         }
     else:
         # Authenticated Analyst / Admin / Local Operator
-        total_alerts_count = db.query(func.count(Alert.id)).scalar() or 0
-        if total_alerts_count == 0 and stream_manager.host_monitoring_active:
+        if stream_manager.host_monitoring_active and db.query(Alert.id).first() is None:
             try:
                 host_sensor.run_full_audit(db)
-            except Exception:
-                pass
-
-        total_alerts = db.query(func.count(Alert.id)).scalar() or 0
-        total_incidents = db.query(func.count(Incident.id)).scalar() or 0
-
-        sev_counts = dict(db.query(Alert.severity, func.count(Alert.id)).group_by(Alert.severity).all())
-        status_counts = dict(db.query(Alert.status, func.count(Alert.id)).group_by(Alert.status).all())
-
-        stats = {
-            "total_alerts": total_alerts,
-            "critical_count": sev_counts.get("CRITICAL", 0),
-            "high_count": sev_counts.get("HIGH", 0),
-            "medium_count": sev_counts.get("MEDIUM", 0),
-            "low_count": sev_counts.get("LOW", 0),
-            "open_count": status_counts.get("OPEN", 0),
-            "investigating_count": status_counts.get("INVESTIGATING", 0),
-            "resolved_count": status_counts.get("RESOLVED", 0),
-            "total_incidents": total_incidents
-        }
-
-        alerts = db.query(Alert).order_by(desc(Alert.timestamp)).limit(100).all()
-        incidents = db.query(Incident).order_by(desc(Incident.risk_score), desc(Incident.last_seen)).limit(50).all()
+            except Exception as e:
+                logger.warning(f"Initial host audit failed: {e}")
         host_info = host_sensor.get_host_info()
+
+    stats = dashboard_stats(db, is_guest)
+    alerts = visible_alerts(db, is_guest).order_by(desc(Alert.timestamp)).limit(100).all()
+    incidents = (
+        visible_incidents(db, is_guest)
+        .order_by(desc(Incident.risk_score), desc(Incident.last_seen)).limit(50).all()
+    )
 
     # Serialize alerts with playbooks and MITRE mappings
     serialized_alerts = []
@@ -301,13 +301,20 @@ def dashboard_view(
             "source_port": a.source_port,
             "destination_ip": a.destination_ip,
             "destination_port": a.destination_port,
-            "device": a.username or host_info.get("hostname", "Protected"),
+            # Imported logs describe other machines, not the one running this application
+            "device": (
+                host_info["hostname"] if a.telemetry_origin in ("HOST_TELEMETRY", "SECURITY_DRILL")
+                else a.destination_ip or "Not recorded"
+            ),
             "username": a.username,
             "timestamp": a.timestamp.isoformat() if a.timestamp else None,
             "status": a.status,
             "what_happened": guidance["what_happened"],
             "why_suspicious": guidance["why_suspicious"],
-            "score_explanation": f"Score {a.risk_score}/100: Host behavioral risk evaluation",
+            "score_explanation": a.score_explanation,
+            "occurrence_count": a.occurrence_count or 1,
+            "first_seen": a.first_seen.isoformat() if a.first_seen else None,
+            "last_seen": a.last_seen.isoformat() if a.last_seen else None,
             "mitre": {
                 "technique": a.mitre_technique,
                 "name": mitre_info["name"],
@@ -315,7 +322,8 @@ def dashboard_view(
                 "url": mitre_info["url"]
             } if a.mitre_technique and mitre_info else None,
             "actions": guidance["recommended_actions"],
-            "raw_log": a.raw_log or a.description
+            # Same rule as the alert detail API: guests do not receive raw telemetry
+            "raw_log": None if is_guest else (a.raw_log or a.description)
         })
 
     return templates.TemplateResponse(
@@ -371,6 +379,7 @@ def alerts_view(
             )
         )
 
+    total = query.count()
     alerts = query.order_by(desc(Alert.timestamp)).offset(offset).limit(limit).all()
 
     return templates.TemplateResponse(
@@ -379,6 +388,7 @@ def alerts_view(
         context={
             "active_page": "alerts",
             "alerts": alerts,
+            "pagination": build_pagination(request, total, limit, offset, len(alerts)),
             "current_severity": severity,
             "current_status": status,
             "current_source": source,
@@ -416,6 +426,8 @@ def alert_investigation_view(
             "active_page": "alerts",
             "item": alert,
             "is_incident": False,
+            "can_triage": can_triage(user),
+            "evidence": None if is_guest_user(user) else (alert.raw_log or alert.description),
             "guidance": guidance,
             "mitre_details": mitre_details,
             "demo_mode": settings.DEMO_MODE,
@@ -437,10 +449,11 @@ def incidents_view(
 
     # Protect sensitive genuine incidents from unauthenticated anonymous users
     if user.username in ("anonymous", "demo_viewer"):
-        query = query.filter(~Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO"))
+        query = query.filter(*demo_only_incident_filter())
 
     if status:
         query = query.filter(Incident.status == status.upper())
+    total = query.count()
     incidents = query.order_by(desc(Incident.risk_score), desc(Incident.last_seen)).offset(offset).limit(limit).all()
 
     return templates.TemplateResponse(
@@ -449,6 +462,7 @@ def incidents_view(
         context={
             "active_page": "incidents",
             "incidents": incidents,
+            "pagination": build_pagination(request, total, limit, offset, len(incidents)),
             "current_status": status,
             "demo_mode": settings.DEMO_MODE,
             "user": user
@@ -468,8 +482,7 @@ def incident_investigation_view(
         raise HTTPException(status_code=404, detail="Incident not found.")
 
     if user.username in ("anonymous", "demo_viewer"):
-        has_real_alerts = any(a.telemetry_origin != "SIMULATED_DEMO" for a in incident.alerts)
-        if has_real_alerts:
+        if not is_demo_only_incident(incident):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required to view genuine incident telemetry."
@@ -477,6 +490,10 @@ def incident_investigation_view(
 
     guidance = get_remediation_guidance(incident.title, incident.description)
     mitre_details = MitreMapper.get_details(incident.mitre_technique)
+    members = sorted(incident.alerts, key=lambda a: a.timestamp)
+
+    def distinct(field: str) -> list:
+        return sorted({str(v) for v in (getattr(a, field) for a in members) if v})
 
     return templates.TemplateResponse(
         request=request,
@@ -485,6 +502,16 @@ def incident_investigation_view(
             "active_page": "incidents",
             "item": incident,
             "is_incident": True,
+            "can_triage": can_triage(user),
+            "members": members,
+            "sources": distinct("source_ip"),
+            "destinations": distinct("destination_ip"),
+            "accounts": distinct("username"),
+            "tools": distinct("source_type"),
+            "evidence": None if is_guest_user(user) else "\n".join(
+                a.raw_log or a.description for a in members[:INCIDENT_EVIDENCE_LIMIT]
+            ),
+            "evidence_truncated": max(0, len(members) - INCIDENT_EVIDENCE_LIMIT),
             "guidance": guidance,
             "mitre_details": mitre_details,
             "demo_mode": settings.DEMO_MODE,
@@ -500,6 +527,7 @@ def upload_view(request: Request, user: User = Depends(get_current_user)):
         name="upload.html",
         context={
             "active_page": "upload",
+            "max_upload_mb": settings.MAX_UPLOAD_SIZE_BYTES // (1024 * 1024),
             "demo_mode": settings.DEMO_MODE,
             "user": user
         }

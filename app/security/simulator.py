@@ -8,7 +8,7 @@ from typing import Dict, Any
 from sqlalchemy import func
 from app.database.connection import SessionLocal
 from app.models.alert import Alert
-from app.models.incident import Incident
+from app.models.incident import Incident, demo_only_incident_filter
 from app.security.normalizer import AlertNormalizer
 from app.security.correlator import IncidentCorrelator
 from app.security.stream import stream_manager
@@ -111,7 +111,7 @@ def generate_and_save_live_threat() -> Dict[str, Any]:
         demo_q = db.query(Alert).filter(Alert.telemetry_origin == "SIMULATED_DEMO")
         total_alerts = demo_q.with_entities(func.count(Alert.id)).scalar() or 0
         total_incidents = db.query(func.count(Incident.id)).filter(
-            ~Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO")
+            *demo_only_incident_filter()
         ).scalar() or 0
 
         sev_counts = dict(demo_q.with_entities(Alert.severity, func.count(Alert.id)).group_by(Alert.severity).all())

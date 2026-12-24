@@ -20,20 +20,24 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    """Upgrade schema with recurrence fields."""
-    with op.batch_alter_table('alerts', schema=None) as batch_op:
-        batch_op.add_column(
-            sa.Column('occurrence_count', sa.Integer(), nullable=False, server_default=sa.text('1'))
-        )
-        batch_op.add_column(
-            sa.Column('first_seen', sa.DateTime(timezone=True), nullable=True)
-        )
-        batch_op.add_column(
-            sa.Column('last_seen', sa.DateTime(timezone=True), nullable=True)
-        )
-        batch_op.create_index(batch_op.f('ix_alerts_first_seen'), ['first_seen'], unique=False)
-        batch_op.create_index(batch_op.f('ix_alerts_last_seen'), ['last_seen'], unique=False)
-        batch_op.create_index('idx_alerts_dedup', ['event_type', 'source_type', 'source_ip', 'status', 'last_seen'], unique=False)
+    """Upgrade schema with recurrence fields. The application may already have added them at startup."""
+    present = {c['name'] for c in sa.inspect(op.get_bind()).get_columns('alerts')}
+    for column in (
+        sa.Column('occurrence_count', sa.Integer(), nullable=False, server_default=sa.text('1')),
+        sa.Column('first_seen', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('last_seen', sa.DateTime(timezone=True), nullable=True),
+    ):
+        if column.name not in present:
+            op.add_column('alerts', column)
+
+    indexes = {i['name'] for i in sa.inspect(op.get_bind()).get_indexes('alerts')}
+    for name, columns in (
+        ('ix_alerts_first_seen', ['first_seen']),
+        ('ix_alerts_last_seen', ['last_seen']),
+        ('idx_alerts_dedup', ['event_type', 'source_type', 'source_ip', 'status', 'last_seen']),
+    ):
+        if name not in indexes:
+            op.create_index(name, 'alerts', columns)
 
 
 def downgrade() -> None:

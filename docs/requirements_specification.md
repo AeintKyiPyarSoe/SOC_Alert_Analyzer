@@ -85,7 +85,7 @@ SOC Alert Analyzer operates as a standalone web application comprised of a Pytho
 - **Client Browsers**: Google Chrome, Mozilla Firefox, Microsoft Edge, Safari (latest 2 versions)
 
 ### 2.4 Design and Implementation Constraints
-- **File Upload Limits**: Maximum file size of 50 MB per log upload for MVP.
+- **File Upload Limits**: Maximum file size of 25 MB (`MAX_UPLOAD_SIZE_MB`) and 5,000 events per log upload.
 - **Rule-Based Scoring**: Risk algorithms must remain deterministic, transparent, and explainable (no black-box ML in MVP).
 - **Zero Heavy Build Tooling**: Jinja2 server-side templates with lightweight vanilla JavaScript and modern CSS to allow instant setup without Node.js/npm dependencies.
 
@@ -211,7 +211,7 @@ SOC Alert Analyzer operates as a standalone web application comprised of a Pytho
 ## 4. Non-Functional Requirements (NFR)
 
 ### 4.1 Performance Requirements
-- **NFR-PERF-01**: Log files containing up to 10,000 records SHALL be ingested, parsed, and normalized within 5 seconds.
+- **NFR-PERF-01**: Log files containing up to 5,000 records (the maximum per upload) SHALL be ingested, parsed, and normalized within 5 seconds.
 - **NFR-PERF-02**: Web page render and REST API response times for dashboard metrics SHALL not exceed 500 milliseconds under standard local loads.
 
 ### 4.2 Reliability & Fault Tolerance

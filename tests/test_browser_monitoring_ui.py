@@ -15,11 +15,19 @@ Executes genuine user interactions across Scenarios 1 through 10 in real headles
   Scenario 10: Accessibility attributes, button state locks, and keyboard navigation
 """
 
+import json
 import time
+import uuid
 import socket
 import threading
+from datetime import datetime, timedelta, timezone
+
 import pytest
+from app.config import settings
+from app.database.connection import SessionLocal
 from app.main import app
+from app.models.alert import Alert
+from app.models.incident import Incident, IncidentAlert
 from app.security.session import session_manager
 from app.security.auth import Role
 from app.security.stream import stream_manager
@@ -101,9 +109,20 @@ def test_scenario_1_initial_checking_neutral_state(auth_page):
     page, base_url = auth_page
 
     pending_routes = []
+    released = []
+
+    def answer(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"host_monitoring_active": true, "monitoring_state": "ACTIVE"}'
+        )
 
     def delayed_status(route):
-        pending_routes.append(route)
+        if released:
+            answer(route)
+        else:
+            pending_routes.append(route)
 
     page.route("**/api/v1/stream/status", delayed_status)
     page.goto(base_url, wait_until="commit")
@@ -119,13 +138,12 @@ def test_scenario_1_initial_checking_neutral_state(auth_page):
     pill_classes = pill.get_attribute("class") or ""
     assert "active" not in pill_classes.split()
 
-    # Now fulfill the held route from the test thread to verify transition to ACTIVE
+    # Now answer every held request to verify the transition to ACTIVE. The page asks again when its
+    # live stream connects, and only the newest answer counts.
     assert len(pending_routes) > 0, "Expected /api/v1/stream/status to be intercepted"
-    pending_routes[0].fulfill(
-        status=200,
-        content_type="application/json",
-        body='{"host_monitoring_active": true, "monitoring_state": "ACTIVE"}'
-    )
+    released.append(True)
+    for route in pending_routes:
+        answer(route)
 
     page.wait_for_selector("#live-sensor-pill.active", timeout=5000)
     assert page.locator("#live-sensor-text").text_content().strip() == "HOST SENSOR: ACTIVE"
@@ -434,3 +452,163 @@ def test_scenario_10_accessibility_and_button_locks(auth_page):
     assert btn.get_attribute("aria-busy") == "false"
 
     page.unroute("**/api/v1/host/monitor/toggle*")
+
+
+# --- Dialogs, sign-in, investigation status, totals and live connection ---
+
+def wipe():
+    with SessionLocal() as db:
+        for model in (IncidentAlert, Incident, Alert):
+            db.query(model).delete()
+        db.commit()
+
+
+@pytest.fixture
+def stored_alerts():
+    """120 alerts: more than the 100 loaded with the page. The oldest is the only critical one."""
+    previous = stream_manager.host_monitoring_active
+    stream_manager.stop_host_monitoring_sync(persist=False)
+    wipe()
+    now = datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc)
+    with SessionLocal() as db:
+        for i in range(120):
+            oldest = i == 119
+            db.add(Alert(
+                id=uuid.uuid4(), timestamp=now - timedelta(minutes=i), source_type="Linux_Auth",
+                telemetry_origin="HISTORICAL_LOG", event_type="ssh_invalid_user",
+                description="oldest critical" if oldest else f"alert {i} <img src=x onerror=window.hacked=1>",
+                source_ip="203.0.113.9", severity="CRITICAL" if oldest else "LOW",
+                risk_score=90 if oldest else 0, status="OPEN", occurrence_count=7 if i == 0 else 1,
+                first_seen=now - timedelta(minutes=i), last_seen=now - timedelta(minutes=i)
+            ))
+        db.commit()
+    yield
+    wipe()
+    if previous:
+        stream_manager.start_host_monitoring_sync(persist=False)
+
+
+def test_dialogs_can_be_opened_again(auth_page):
+    page, url = auth_page
+    page.goto(url)
+    for opener, dialog in (
+        (".btn-header-help", "#help-modal"),
+        ("#header-auth-btn", "#auth-modal"),
+        ("button:has-text('Explore sample data')", "#playground-modal"),
+    ):
+        for _ in range(2):
+            page.locator(opener).first.click()
+            page.wait_for_selector(f"{dialog}.open", state="visible", timeout=3000)
+            page.keyboard.press("Escape")
+            page.wait_for_selector(f"{dialog}.open", state="detached", timeout=3000)
+
+
+def test_queue_shows_totals_and_finds_older_alerts(auth_page, stored_alerts):
+    page, url = auth_page
+    page.goto(url)
+    assert page.locator("#status-count-all").text_content().strip() == "120"
+    assert page.locator("#count-critical").text_content().strip() == "1"
+    first = page.locator(".alert-row").first
+    assert first.locator(".score-badge").text_content().strip() == "0"
+    assert "×7" in first.text_content()
+    assert "2026-10-01 10:00:00 UTC" in first.text_content()
+    assert page.evaluate("window.hacked") is None
+
+    page.locator("#card-critical").click()
+    page.wait_for_selector(".alert-row:has-text('oldest critical')", timeout=5000)
+    assert page.locator(".alert-row").count() == 1
+
+
+def test_investigation_status_is_saved(auth_page, stored_alerts):
+    page, url = auth_page
+    page.goto(url)
+    for status, label in (("INVESTIGATING", "Investigating"), ("FALSE_POSITIVE", "False positive"), ("OPEN", "Needs review")):
+        page.locator(f"#details-panel [data-set-status={status}]").click()
+        page.wait_for_selector(f"#details-panel .status-{status.lower()}:has-text('{label}')", timeout=5000)
+        with SessionLocal() as db:
+            assert db.query(Alert).filter(Alert.status == status).count() == (120 if status == "OPEN" else 1)
+
+
+def test_failed_status_change_is_not_shown_as_success(auth_page, stored_alerts):
+    page, url = auth_page
+    page.goto(url)
+    page.route("**/api/v1/alerts/*/status", lambda route: route.abort())
+    page.locator("#details-panel [data-set-status=RESOLVED]").click()
+    page.wait_for_selector(".toast-message:has-text('was not changed')", timeout=5000)
+    assert page.locator("#details-panel .status-open").count() == 1
+
+
+def test_sign_in_and_out_refresh_the_page(browser_instance, browser_server, stored_alerts):
+    context = browser_instance.new_context()
+    page = context.new_page()
+    try:
+        page.goto(browser_server)
+        assert page.locator("#status-count-all").text_content().strip() == "0"
+        page.locator("#header-auth-btn").click()
+        page.locator("#auth-key-input").fill(settings.ANALYST_API_KEY)
+        page.locator("#btn-auth-submit").click()
+        page.wait_for_function("() => document.getElementById('status-count-all').textContent.trim() === '120'", timeout=8000)
+        page.wait_for_function("() => document.getElementById('header-auth-label').textContent.includes('Analyst')", timeout=5000)
+        page.locator("#header-auth-btn").click()
+        page.locator("#btn-auth-logout").click()
+        page.wait_for_function("() => document.getElementById('status-count-all').textContent.trim() === '0'", timeout=8000)
+    finally:
+        context.close()
+
+
+def test_restarting_the_stream_keeps_one_connection(auth_page):
+    page, url = auth_page
+    page.add_init_script("""
+        window.sockets = [];
+        const Native = window.WebSocket;
+        window.WebSocket = class extends Native { constructor(...a) { super(...a); window.sockets.push(this); } };
+    """)
+    page.goto(url)
+    page.wait_for_function("() => window.sockets.some(s => s.readyState === 1)", timeout=8000)
+    page.evaluate("Promise.all([initThreatStream(), initThreatStream(), initThreatStream()])")
+    page.wait_for_function("() => window.sockets.filter(s => s.readyState === 1).length === 1", timeout=8000)
+    page.wait_for_timeout(500)
+    assert page.evaluate("window.sockets.filter(s => s.readyState <= 1).length") == 1
+
+
+def test_playground_labels_match_their_content(auth_page):
+    page, url = auth_page
+    page.goto(url)
+    page.locator("button:has-text('Explore sample data')").click()
+    for button in page.locator("#playground-modal .sample-choice-btn").all():
+        button.click()
+        records = json.loads(page.locator("#playground-json-editor").input_value())
+        assert f"({len(records)} alert" in button.text_content()
+
+
+def test_incident_page_shows_member_evidence_and_saves_status(auth_page, stored_alerts):
+    page, url = auth_page
+    now = datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc)
+    incident_id = uuid.uuid4()
+    with SessionLocal() as db:
+        db.add(Incident(
+            id=incident_id, title="Case", description="d", risk_score=60, status="OPEN",
+            first_seen=now, last_seen=now, alert_count=2
+        ))
+        db.flush()
+        for alert in db.query(Alert).limit(2):
+            db.add(IncidentAlert(incident_id=incident_id, alert_id=alert.id))
+        db.commit()
+    page.goto(f"{url}/incidents/{incident_id}")
+    assert "203.0.113.9" in page.locator(".evidence-table").text_content()
+    assert "alert " in page.locator("#raw-log-block").text_content()
+    with page.expect_navigation():
+        page.locator("button:has-text('Mark resolved')").click()
+    with SessionLocal() as db:
+        assert db.get(Incident, incident_id).status == "RESOLVED"
+        assert db.query(Alert).filter(Alert.status == "RESOLVED").count() == 2
+
+
+@pytest.mark.parametrize("path", ["/", "/alerts", "/incidents", "/upload"])
+def test_pages_fit_a_phone_screen(auth_page, path):
+    page, url = auth_page
+    for width in (390, 800):
+        page.set_viewport_size({"width": width, "height": 844})
+        page.goto(url + path)
+        assert page.evaluate("document.documentElement.scrollWidth - window.innerWidth") <= 0, width
+        assert page.locator("#header-auth-btn").is_visible()

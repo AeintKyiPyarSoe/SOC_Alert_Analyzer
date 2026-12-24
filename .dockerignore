@@ -18,8 +18,16 @@ htmlcov/
 
 # Local databases and runtime state
 *.db
-soc_alerts.db
+*.db-wal
+*.db-shm
+*.db-journal
 .auth_credentials
+monitoring_preferences.json
+
+# Secrets (injected through docker-compose environment, never baked into the image)
+.env
+.env.*
+!.env.example
 
 # Virtual environments
 venv/

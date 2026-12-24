@@ -28,6 +28,17 @@ def test_origin_validation_negative_arbitrary_localhost_ports():
     assert is_allowed_origin("http://127.0.0.1:9999") is False
     assert is_allowed_origin("http://localhost:1337") is False
 
+def test_origin_of_the_listening_socket_is_accepted_on_any_port():
+    """A page served with --port 9000 (or over the LAN with --host 0.0.0.0) may open its own live stream."""
+    assert is_allowed_origin("http://127.0.0.1:9000", server=("127.0.0.1", 9000)) is True
+    assert is_allowed_origin("http://localhost:9000", server=("127.0.0.1", 9000)) is True
+    assert is_allowed_origin("http://192.168.1.100:9000", server=("192.168.1.100", 9000)) is True
+    # Other services on the same computer and other hosts remain untrusted
+    assert is_allowed_origin("http://127.0.0.1:3000", server=("127.0.0.1", 9000)) is False
+    assert is_allowed_origin("http://192.168.1.101:9000", server=("192.168.1.100", 9000)) is False
+    assert is_allowed_origin("http://evil-attacker.com:9000", server=("127.0.0.1", 9000)) is False
+    assert is_allowed_origin("null", server=("127.0.0.1", 9000)) is False
+
 def test_origin_validation_negative_malformed_origins():
     """Verify that malformed origins with userinfo, paths, queries, or invalid schemes are rejected."""
     assert is_allowed_origin("") is False

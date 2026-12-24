@@ -26,7 +26,12 @@ BEARER_TOKEN_REGEX = re.compile(
 )
 
 STANDALONE_WS_TICKET_REGEX = re.compile(
-    r"\bwst_[a-fA-F0-9]{24,}\b"
+    r"\bwst_(?!\[)[A-Za-z0-9_\-]{24,}"
+)
+
+API_KEY_HEADER_REGEX = re.compile(
+    r"((?:x-api-key|x-csrf-token)[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9_\-\.]{8,}",
+    re.IGNORECASE
 )
 
 COOKIE_SESSION_REGEX = re.compile(
@@ -43,6 +48,7 @@ def redact_sensitive_string(text: str) -> str:
       - Bearer tokens: Bearer ey... -> Bearer [REDACTED]
       - Standalone WebSocket tickets: wst_... -> wst_[REDACTED]
       - Session cookie fragments: soc_session=... -> soc_session=[REDACTED]
+      - Header fragments: X-API-Key: ... -> X-API-Key: [REDACTED]
     """
     if not isinstance(text, str):
         return text
@@ -53,11 +59,14 @@ def redact_sensitive_string(text: str) -> str:
     # 2. Bearer / Token headers in logs
     text = BEARER_TOKEN_REGEX.sub(r"\1[REDACTED]", text)
 
-    # 3. Standalone WebSocket tickets (e.g. wst_32_hex_chars)
+    # 3. Standalone WebSocket tickets (URL-safe base64, may contain '-' and '_')
     text = STANDALONE_WS_TICKET_REGEX.sub("wst_[REDACTED]", text)
 
     # 4. Session cookie tokens
     text = COOKIE_SESSION_REGEX.sub(r"\1[REDACTED]", text)
+
+    # 5. API key / CSRF headers
+    text = API_KEY_HEADER_REGEX.sub(r"\1[REDACTED]", text)
 
     return text
 

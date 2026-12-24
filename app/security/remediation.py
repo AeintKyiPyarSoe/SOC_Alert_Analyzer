@@ -325,6 +325,86 @@ EXPLANATION_TEMPLATES: Dict[str, Dict[str, Any]] = {
     }
 }
 
+# Additional playbooks for event types that previously fell back to a generic narrative
+EXPLANATION_TEMPLATES.update({
+    "inhibit_system_recovery": EXPLANATION_TEMPLATES["shadow_deletion"],
+    "compromised account": {
+        "title": "Possible Account Compromise After Password Guessing",
+        "what_happened": "Several failed logins from one source were followed by a successful login from the same source.",
+        "why_suspicious": "This is the pattern left behind when someone guesses passwords until one works. The account may now be under their control.",
+        "recommended_actions": [
+            "Ask the account owner whether the successful login was theirs.",
+            "If it was not, reset the password and end all active sessions for the account.",
+            "Block the source IP address at the firewall while you investigate.",
+            "Review what the account did after the successful login (commands, new users, new services).",
+            "Turn on multi-factor authentication or key-only login for the account."
+        ]
+    },
+    "ssh_login_successful": {
+        "title": "Successful SSH Login",
+        "what_happened": "Someone logged into this computer remotely over SSH with valid credentials.",
+        "why_suspicious": "A successful login is normal when you recognize the user and the source address. It matters if the source is unknown or if it follows failed attempts.",
+        "recommended_actions": [
+            "Check that you recognize the user name and the source IP address.",
+            "Look for failed logins from the same address shortly before this one.",
+            "If the login is not yours, change the password and remove unknown SSH keys.",
+            "Mark the alert as a false positive if this was expected."
+        ]
+    },
+    "powershell_script_block": {
+        "title": "Suspicious PowerShell Execution (MITRE T1059.001)",
+        "what_happened": "PowerShell ran a script with options that are often used to hide what it does, such as encoded commands or code downloaded from the internet.",
+        "why_suspicious": "Attackers use PowerShell because it is already installed on every Windows computer and can run code without saving a file.",
+        "recommended_actions": [
+            "Read the command line in the raw telemetry and check whether you or an installed program started it.",
+            "Identify the parent process that launched PowerShell.",
+            "If it is unknown, disconnect the computer from the network and stop the process.",
+            "Run a full antivirus scan."
+        ]
+    },
+    "windows_defender_threat": {
+        "title": "Malware Detected by Windows Defender",
+        "what_happened": "Windows Defender found a file or program that matches known malware.",
+        "why_suspicious": "The detection itself is reliable evidence that something harmful reached this computer, even if it was blocked.",
+        "recommended_actions": [
+            "Open Windows Security and confirm that the threat was removed or quarantined.",
+            "Run a full or offline scan.",
+            "Work out how the file arrived (download, email attachment, USB drive) and delete the source.",
+            "Change important passwords from a different, clean device if the malware was running."
+        ]
+    },
+    "windows_privilege_escalation": {
+        "title": "Account Added to a Privileged Group",
+        "what_happened": "A user account was added to a group with administrator-level rights.",
+        "why_suspicious": "Attackers add their own account to privileged groups so that they keep full control of the computer.",
+        "recommended_actions": [
+            "Check with the administrator whether this change was planned.",
+            "Remove the account from the group if nobody can explain it.",
+            "Review what the account that made the change did before and after it."
+        ]
+    },
+    "windows_account_created": {
+        "title": "New Windows User Account Created",
+        "what_happened": "A new user account was created on this computer.",
+        "why_suspicious": "An unexpected account is a common way for an attacker to come back later.",
+        "recommended_actions": [
+            "Confirm that you or an administrator created the account.",
+            "Disable the account if it is unknown.",
+            "Check whether it was also added to the Administrators group."
+        ]
+    },
+    "firewall_blocked_traffic": {
+        "title": "Connection Blocked by the Firewall",
+        "what_happened": "The firewall stopped a network connection before it reached a program on this computer.",
+        "why_suspicious": "One blocked connection is routine. Many from the same address usually mean that someone is looking for open services.",
+        "recommended_actions": [
+            "No action is needed for a single blocked connection.",
+            "If the same address appears repeatedly, block it at the router or perimeter firewall.",
+            "Confirm that the targeted port is not needed by a program you use."
+        ]
+    }
+})
+
 DEFAULT_EXPLANATION = {
     "title": "Host Behavioral Anomaly",
     "what_happened": "A security monitoring sensor flagged anomalous activity matching a security detection rule or threat pattern.",
@@ -339,7 +419,12 @@ DEFAULT_EXPLANATION = {
 
 def get_remediation_guidance(event_type: str, description: str = "") -> Dict[str, Any]:
     """Retrieve plain-language explanation and recommended defensive playbook with dynamic synthesis."""
-    target = f"{event_type.lower()} {description.lower()}"
+    event_key = str(event_type or "").strip().lower()
+    description = description or ""
+    # An exact event type wins over keywords that merely appear in the description
+    if event_key in EXPLANATION_TEMPLATES:
+        return EXPLANATION_TEMPLATES[event_key]
+    target = f"{event_key} {description.lower()}"
     for key, val in EXPLANATION_TEMPLATES.items():
         if key in target:
             return val

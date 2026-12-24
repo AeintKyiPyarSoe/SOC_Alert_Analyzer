@@ -39,6 +39,7 @@ def test_assess_socket_reachability_wildcard_lan():
 
     with patch("psutil.net_if_addrs", return_value=mock_addrs), \
          patch("psutil.net_if_stats", return_value=mock_stats), \
+         patch.object(sensor, "inspect_port_firewall_rule", return_value={"rule_status": "UNKNOWN"}), \
          patch.object(sensor, "is_firewall_enabled", return_value=True):
         res = sensor.assess_socket_reachability("0.0.0.0", 4444)
 
@@ -64,6 +65,7 @@ def test_assess_socket_reachability_wildcard_public_reachability():
 
     with patch("psutil.net_if_addrs", return_value=mock_addrs), \
          patch("psutil.net_if_stats", return_value=mock_stats), \
+         patch.object(sensor, "inspect_port_firewall_rule", return_value={"rule_status": "UNKNOWN"}), \
          patch.object(sensor, "is_firewall_enabled", return_value=False):
         res = sensor.assess_socket_reachability("0.0.0.0", 23)
 
@@ -78,7 +80,8 @@ def test_assess_socket_reachability_specific_public_ip():
     """Socket bound directly to an external public IP must be confirmed as INTERNET_EXPOSED."""
     sensor = HostSecuritySensor()
 
-    with patch.object(sensor, "is_firewall_enabled", return_value=True):
+    with patch.object(sensor, "inspect_port_firewall_rule", return_value={"rule_status": "UNKNOWN"}), \
+         patch.object(sensor, "is_firewall_enabled", return_value=True):
         res = sensor.assess_socket_reachability("8.8.8.8", 3389)
 
         assert res["binding_type"] == "SPECIFIC_INTERFACE"
@@ -131,7 +134,8 @@ def test_assess_socket_reachability_indeterminate_firewall():
     """When firewall state or permissions are indeterminate, report UNKNOWN with LOW confidence."""
     sensor = HostSecuritySensor()
 
-    with patch.object(sensor, "is_firewall_enabled", return_value=None):
+    with patch.object(sensor, "inspect_port_firewall_rule", return_value={"rule_status": "UNKNOWN"}), \
+         patch.object(sensor, "is_firewall_enabled", return_value=None):
         res = sensor.assess_socket_reachability("192.168.1.10", 445)
         assert res["firewall_mitigation"] == "UNKNOWN"
         assert res["reachability"] == "LAN_ACCESSIBLE"
@@ -154,6 +158,7 @@ def test_assess_socket_reachability_ipv6():
 
     with patch("psutil.net_if_addrs", return_value=mock_addrs), \
          patch("psutil.net_if_stats", return_value=mock_stats), \
+         patch.object(sensor, "inspect_port_firewall_rule", return_value={"rule_status": "UNKNOWN"}), \
          patch.object(sensor, "is_firewall_enabled", return_value=True):
         res_wc = sensor.assess_socket_reachability("::", 4444)
         assert res_wc["binding_type"] == "WILDCARD"

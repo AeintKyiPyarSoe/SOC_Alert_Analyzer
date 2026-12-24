@@ -1,9 +1,9 @@
 from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from sqlalchemy import (
-    String, Integer, Boolean, Text, DateTime, CheckConstraint, Index, Uuid
+    JSON, String, Integer, Boolean, Text, DateTime, CheckConstraint, Index, Uuid
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database.connection import Base
@@ -39,6 +39,8 @@ class Alert(Base):
     
     severity: Mapped[str] = mapped_column(String(16), default="MEDIUM", index=True)
     risk_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Breakdown returned by RiskEngine.calculate_risk (NULL for alerts stored before v1.2.17)
+    risk_factors: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON(none_as_null=True), nullable=True)
     mitre_technique: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32), default="OPEN", index=True)
     raw_log: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -68,3 +70,9 @@ class Alert(Base):
         Index("idx_alerts_origin_timestamp", "telemetry_origin", "timestamp"),
         Index("idx_alerts_dedup", "event_type", "source_type", "source_ip", "status", "last_seen"),
     )
+
+    @property
+    def score_explanation(self) -> str:
+        """Readable breakdown of the risk score."""
+        from app.security.risk_engine import RiskEngine
+        return RiskEngine.explain(self.risk_score, self.risk_factors)

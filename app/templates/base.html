@@ -8,7 +8,7 @@
 </head>
 <body>
     <!-- 11. Accessibility: Skip to Content Link -->
-    <a href="#alert-queue-section" class="skip-link">Skip to alerts</a>
+    <a href="#main-content" class="skip-link">Skip to content</a>
 
     <!-- Header Region: Brand, LAB badge, private workspace label, help button, Nicole's initial -->
     <header class="site-header" role="banner">
@@ -67,8 +67,8 @@
     <footer class="site-footer" role="contentinfo">
         <div class="footer-container">
             <span>SOC Alert Analyzer — Nicole’s Security Lab • Portfolio demonstration</span>
-            <button class="btn-reset-demo" onclick="resetDemo()" aria-label="Reset demo dataset to initial state">
-                ↺ Reset demo
+            <button class="btn-reset-demo" onclick="resetDemo()" aria-label="Reset filters and checklists, then scan this host again">
+                ↺ Reset view &amp; rescan
             </button>
         </div>
     </footer>
@@ -82,7 +82,7 @@
             </div>
             <div class="modal-dialog-body">
                 <p style="color: var(--text-muted); font-size: 0.84rem;">
-                    Load curated sample telemetry or paste custom Wazuh / Suricata JSON records (supports JSON array, single JSON object, or JSONL up to 1,000 records / 2 MB).
+                    Load curated sample telemetry or paste custom Wazuh / Suricata JSON records (supports JSON array, single JSON object, or JSONL up to 5,000 records / 2 MB).
                 </p>
 
                 <!-- Sample choices -->
@@ -92,13 +92,13 @@
                     </label>
                     <div class="sample-choices-group">
                         <button type="button" class="sample-choice-btn" onclick="loadPlaygroundSample('mixed')">
-                            🛡️ Mixed (12 alerts)
+                            🛡️ Mixed (3 alerts)
                         </button>
                         <button type="button" class="sample-choice-btn" onclick="loadPlaygroundSample('wazuh')">
-                            🖥️ Wazuh (6 alerts)
+                            🖥️ Wazuh (2 alerts)
                         </button>
                         <button type="button" class="sample-choice-btn" onclick="loadPlaygroundSample('suricata')">
-                            🌐 Suricata (6 alerts)
+                            🌐 Suricata (1 alert)
                         </button>
                     </div>
                 </div>
@@ -141,21 +141,24 @@
             <div class="modal-dialog-body">
                 <!-- Scoring Guide -->
                 <div class="help-guide-section">
-                    <h4>How Priority Scoring Works (0–100 Demo Policy)</h4>
+                    <h4>How Priority Scoring Works (0–100)</h4>
                     <p style="color: var(--text-muted); font-size: 0.82rem;">
-                        The 0–100 score indicates triage precedence rather than a statistical probability of compromise or vendor risk score.
+                        The score is the sum of the parts below, limited to 0–100. It shows what to look at first; it is not a probability of compromise. Every alert displays its own calculation.
                     </p>
                     <table class="help-table">
                         <thead>
                             <tr><th>Source or Condition</th><th>Calculation Policy</th></tr>
                         </thead>
                         <tbody>
-                            <tr><td>Wazuh Log Level</td><td><code>round(rule.level / 16 × 85)</code></td></tr>
-                            <tr><td>Suricata Severity 1</td><td>Base score 70</td></tr>
-                            <tr><td>Suricata Severity 2</td><td>Base score 40</td></tr>
-                            <tr><td>Suricata Severity 3+</td><td>Base score 15</td></tr>
-                            <tr><td>High Attempt Count (≥ 20)</td><td>Add +12 bonus points</td></tr>
-                            <tr><td>Final Score Range</td><td>Capped between 0 and 100</td></tr>
+                            <tr><td>Event type baseline</td><td>For example failed login 45, invalid SSH user 50, successful login 15, unknown event 30</td></tr>
+                            <tr><td>Wazuh rule level</td><td>Baseline at least 35 (level 5–7), 50 (8–11), 70 (12 or higher)</td></tr>
+                            <tr><td>Suricata severity</td><td>Baseline at least 65 (severity 1), 45 (2), 25 (3)</td></tr>
+                            <tr><td>Related events within 5 minutes</td><td>2–4: +5, 5–9: +10, 10–29: +20, 30 or more: +30</td></tr>
+                            <tr><td>Known attack signature</td><td>+10</td></tr>
+                            <tr><td>Public source address</td><td>+5</td></tr>
+                            <tr><td>Privileged account targeted</td><td>+10</td></tr>
+                            <tr><td>Routine internal activity</td><td>−20</td></tr>
+                            <tr><td>Bands</td><td>Low 0–24, Medium 25–49, High 50–74, Critical 75–100</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -172,7 +175,7 @@
                 <div class="help-guide-section">
                     <h4>Privacy & Session Behavior</h4>
                     <p style="color: var(--text-muted); font-size: 0.82rem;">
-                        Review marks and checklist step completions are persisted safely in the browser tab's <code>sessionStorage</code>. The prototype operates locally without uploading imported alert contents to third-party AI models or tracking telemetry.
+                        Investigation status is stored in the application's database. Checklist progress is kept only in this browser tab. The application operates locally without uploading imported alert contents to third-party AI models or tracking telemetry.
                     </p>
                 </div>
 

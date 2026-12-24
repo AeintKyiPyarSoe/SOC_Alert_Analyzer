@@ -125,7 +125,7 @@
       "expected_technique": "T1543.003",
       "technique_match": true,
       "event_type": "windows_service_installed",
-      "description": "[Event 7045] Windows Service Installed",
+      "description": "[Event 7045] Windows Service Installed (Service: MaliciousAgent)",
       "correct": true
     },
     {
@@ -138,7 +138,7 @@
       "expected_technique": "T1098",
       "technique_match": true,
       "event_type": "windows_privilege_escalation",
-      "description": "[Event 4732] User Added to Local Administrators Group (User: Local Administrators Group)",
+      "description": "[Event 4732] User Added to Local Administrators Group (User: attacker_user)",
       "correct": true
     },
     {

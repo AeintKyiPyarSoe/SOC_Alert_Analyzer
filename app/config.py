@@ -5,27 +5,68 @@ import secrets
 from pathlib import Path
 from typing import List, Optional
 
+# Values shipped in .env.example (current and earlier versions). They are publicly known,
+# so a copied-but-unedited template must never become a working credential.
+TEMPLATE_PLACEHOLDER_VALUES = {
+    "generate_and_insert_a_random_32_character_secret_here",
+    "admin_generate_a_strong_random_key_here",
+    "analyst_generate_a_strong_random_key_here",
+    "replace_with_strong_database_password",
+}
+
+
+def is_template_placeholder(value: Optional[str]) -> bool:
+    """True when a value is an unedited placeholder from .env.example."""
+    return bool(value) and value.strip().lower() in TEMPLATE_PLACEHOLDER_VALUES
+
+
+def load_env_file(env_path: Path) -> List[str]:
+    """
+    Loads KEY=VALUE pairs from a .env file into the process environment.
+
+    Real environment variables always take precedence. Blank values and unedited
+    template placeholders are ignored. Set SOC_IGNORE_DOTENV=true to skip the file.
+    Returns the names (never the values) of the variables that were applied.
+    """
+    if os.getenv("SOC_IGNORE_DOTENV", "").lower() in ("true", "1", "yes"):
+        return []
+    try:
+        if not env_path.is_file():
+            return []
+        from dotenv import dotenv_values
+        values = dotenv_values(env_path, encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        print(f"[!] Warning: could not read {env_path}: {type(exc).__name__}", file=sys.stderr)
+        return []
+
+    applied = []
+    for key, value in values.items():
+        if not value or is_template_placeholder(value) or key in os.environ:
+            continue
+        os.environ[key] = value
+        applied.append(key)
+    return applied
+
+
 # Determine base and writable data directories
 if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
     # Running inside a PyInstaller standalone bundle - resources extracted to _MEIPASS (read-only)
     BASE_DIR = Path(sys._MEIPASS)
 
     # Writable user data directory (never store databases or credentials in temporary _MEIPASS)
-    data_dir_env = os.getenv("DATA_DIR")
-    if data_dir_env:
-        DATA_DIR = Path(data_dir_env)
-    elif sys.platform == "win32":
-        local_app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        if local_app_data:
-            DATA_DIR = Path(local_app_data) / "SOC_Alert_Analyzer"
-        else:
-            DATA_DIR = Path.home() / ".soc_alert_analyzer"
+    _local_app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if sys.platform == "win32" and _local_app_data:
+        _default_data_dir = Path(_local_app_data) / "SOC_Alert_Analyzer"
     else:
-        DATA_DIR = Path.home() / ".soc_alert_analyzer"
+        _default_data_dir = Path.home() / ".soc_alert_analyzer"
 
+    # The executable reads its optional .env from the data directory
+    load_env_file(Path(os.getenv("DATA_DIR") or _default_data_dir) / ".env")
+    DATA_DIR = Path(os.getenv("DATA_DIR") or _default_data_dir)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 else:
     BASE_DIR = Path(__file__).resolve().parent.parent
+    load_env_file(BASE_DIR / ".env")
     data_dir_env = os.getenv("DATA_DIR")
     if data_dir_env:
         DATA_DIR = Path(data_dir_env)
@@ -45,6 +86,9 @@ def _load_or_generate_local_credentials(data_dir: Path) -> dict:
             with open(creds_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if data.get("admin_key") and data.get("secret_key"):
+                    # Only the process that generates the keys is a "first run"
+                    data["is_first_run"] = False
+                    data.setdefault("analyst_key", f"analyst_{secrets.token_urlsafe(24)}")
                     return data
         except Exception:
             pass
@@ -55,7 +99,6 @@ def _load_or_generate_local_credentials(data_dir: Path) -> dict:
         "admin_key": f"admin_{secrets.token_urlsafe(24)}",
         "analyst_key": f"analyst_{secrets.token_urlsafe(24)}",
         "secret_key": secrets.token_hex(32),
-        "is_first_run": True
     }
     try:
         with open(creds_file, "w", encoding="utf-8") as f:
@@ -84,7 +127,9 @@ def _load_or_generate_local_credentials(data_dir: Path) -> dict:
     except Exception:
         pass
 
-    return generated
+    # Returned to the caller only; never persisted, so later launches do not
+    # print the plaintext keys again.
+    return {**generated, "is_first_run": True}
 
 
 def load_monitoring_preferences(data_dir: Optional[Path] = None) -> dict:
@@ -192,7 +237,7 @@ def save_monitoring_preferences(
 
 class Settings:
     PROJECT_NAME: str = "SOC Alert Analyzer"
-    VERSION: str = "1.2.16"
+    VERSION: str = "1.2.17"
     API_V1_STR: str = "/api/v1"
     BASE_DIR: Path = BASE_DIR
     DATA_DIR: Path = DATA_DIR
@@ -360,6 +405,17 @@ class Settings:
             self.ANALYST_API_KEY: Optional[str] = _env_analyst_key
             self.FIRST_RUN_GENERATED: bool = False
         else:
+            # Unedited .env.example placeholders are public knowledge: auto-generate instead
+            if any(is_template_placeholder(v) for v in (_env_secret, _env_admin_key, _env_analyst_key)):
+                print(
+                    "[!] Warning: ignoring placeholder secrets copied from .env.example; "
+                    "using auto-generated local credentials instead.",
+                    file=sys.stderr
+                )
+                _env_secret = None if is_template_placeholder(_env_secret) else _env_secret
+                _env_admin_key = None if is_template_placeholder(_env_admin_key) else _env_admin_key
+                _env_analyst_key = None if is_template_placeholder(_env_analyst_key) else _env_analyst_key
+
             # Development / Standalone Desktop: if auth is disabled, require explicit opt-in
             if not self.AUTH_ENABLED and not self.ALLOW_INSECURE_AUTH_DISABLED:
                 raise RuntimeError(
@@ -385,11 +441,13 @@ class Settings:
         self.MAX_EVENTS_PER_UPLOAD: int = int(os.getenv("MAX_EVENTS_PER_UPLOAD", "5000"))
         self.DB_BATCH_SIZE: int = int(os.getenv("DB_BATCH_SIZE", "250"))
         self.UPLOAD_DIR: Path = self.DATA_DIR / "uploads"
-        self.ALLOWED_EXTENSIONS: set = {".json", ".log", ".txt", ".eve", ".xml", ".csv"}
+        self.ALLOWED_EXTENSIONS: set = {".json", ".log", ".txt", ".eve", ".xml", ".csv", ".jsonl", ".ndjson"}
 
         # Correlation & Deduplication Engine Configuration
         self.CORRELATION_WINDOW_SECONDS: int = int(os.getenv("CORRELATION_WINDOW_SECONDS", "300"))
         self.DEDUP_WINDOW_SECONDS: int = int(os.getenv("DEDUP_WINDOW_SECONDS", "300"))
+        # Failed logins needed before a later success is reported as a compromised account
+        self.BRUTE_FORCE_MIN_FAILURES: int = int(os.getenv("BRUTE_FORCE_MIN_FAILURES", "3"))
         self.MAX_ALERTS_PER_INCIDENT: int = int(os.getenv("MAX_ALERTS_PER_INCIDENT", "1000"))
 
         # Real Host Monitoring & Demonstration Simulation Controls (hydrated from persisted preferences)

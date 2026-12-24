@@ -1,5 +1,5 @@
 import logging
-from sqlalchemy import create_engine, text, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 from app.config import settings
 
@@ -83,4 +83,11 @@ def init_db():
                     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_incidents_correlation_key ON incidents (correlation_key)"))
                     logger.info("Migrated SQLite: added column 'correlation_key' to incidents.")
         except Exception as e:
-            logger.debug(f"Migration check skipped: {e}")
+            logger.warning(f"SQLite schema upgrade failed: {e}")
+
+    # create_all() never alters existing tables, so add later columns on every database engine
+    existing = {c["name"] for c in inspect(engine).get_columns("alerts")}
+    if "risk_factors" not in existing:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE alerts ADD COLUMN risk_factors JSON"))
+        logger.info("Migrated database: added column 'risk_factors' to alerts.")

@@ -1,10 +1,15 @@
+import os
+
+# A developer's local .env must not change test behaviour
+os.environ.setdefault("SOC_IGNORE_DOTENV", "true")
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.database.connection import Base, get_db
+from app.database.connection import Base, get_db, init_db
 from app.config import settings
 from app.main import app
 
@@ -17,6 +22,11 @@ engine = create_engine(
     poolclass=StaticPool,
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+@pytest.fixture(scope="session", autouse=True)
+def application_database():
+    """Creates the tables of the file database, which background workers and some tests use directly."""
+    init_db()
 
 @pytest.fixture(scope="function")
 def db_session():

@@ -2,13 +2,13 @@
 
 [![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776AB.svg?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/framework-FastAPI-009688.svg?style=flat&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Tests](https://img.shields.io/badge/tests-354%20passed%20%7C%200%20skipped-brightgreen.svg?style=flat&logo=pytest&logoColor=white)](https://docs.pytest.org/)
-[![Coverage](https://img.shields.io/badge/coverage-86.14%25%20(Windows%203.12)-brightgreen.svg?style=flat&logo=pytest&logoColor=white)](https://docs.pytest.org/)
+[![Tests](https://img.shields.io/badge/tests-464%20passed%20%7C%200%20skipped-brightgreen.svg?style=flat&logo=pytest&logoColor=white)](https://docs.pytest.org/)
+[![Coverage](https://img.shields.io/badge/coverage-88.95%25%20(Windows%203.13)-brightgreen.svg?style=flat&logo=pytest&logoColor=white)](https://docs.pytest.org/)
 [![CI/CD](https://img.shields.io/badge/CI%2FCD-GitHub%20Actions-2088FF.svg?style=flat&logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![Security Scans](https://img.shields.io/badge/security%20scans-Bandit%20%7C%20Pip--Audit%20%7C%20Ruff-blueviolet.svg?style=flat&logo=shield)](SECURITY.md)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE%20ATT%26CK-Enterprise%20v14-6F42C1.svg?style=flat)](https://attack.mitre.org/)
 [![UI/UX](https://img.shields.io/badge/design%20system-Nicole’s%20Security%20Lab-A0EDC5.svg?style=flat&logoColor=black)](docs/UI_UX_specification.md)
-[![Release](https://img.shields.io/badge/release-v1.2.16-orange.svg?style=flat&logo=windows)](https://github.com/AeintKyiPyarSoe/SOC_Alert_Analyzer/releases)
+[![Release](https://img.shields.io/badge/release-v1.2.17-orange.svg?style=flat&logo=windows)](https://github.com/AeintKyiPyarSoe/SOC_Alert_Analyzer/releases)
 [![SBOM](https://img.shields.io/badge/SBOM-CycloneDX%20v1.5%20%7C%20SPDX-blue.svg)](sbom.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -43,7 +43,7 @@
   * **Bounded Memory Store**: Session storage, login rate limiters, and lockouts automatically prune expired entries and enforce capacity bounds to prevent memory exhaustion.
 * **WebSocket Defense & Single-Use Handshake Tickets**:
   * `/ws/threats` eliminates long-lived keys in URL query strings, using browser session cookies or short-lived, single-use connection tickets (`POST /api/v1/auth/ws-ticket`).
-  * Enforces strict Origin header validation against allowed schemes, hostnames, and ports. Rejects malformed origins with credentials, paths, query strings, or fragments, and rejects arbitrary localhost ports outside documented launcher bounds.
+  * Enforces strict Origin header validation against allowed schemes, hostnames, and ports. Rejects malformed origins with credentials, paths, query strings, or fragments, and rejects arbitrary localhost ports. A page served by the program itself is accepted on whatever port it was started with (`--port 9000`).
   * Implements stream-level data separation so unauthenticated, guest, or viewer clients never receive sensitive genuine host telemetry or live malicious process events.
 * **Multi-Worker Execution Guard**:
   * Launcher enforces single-worker execution (`--workers 1`) to prevent split-brain session state and disjoint WebSocket connections across unshared worker process memories.
@@ -58,6 +58,7 @@
   * Binary magic header validation (`MZ`, `ELF`, Mach-O, `PK`) rejecting malware or binaries disguised as text logs.
   * XML external entity (XXE) defense using `defusedxml` parser.
   * Path traversal sanitization stripping directory escape sequences (`../`, `..\`).
+  * Accepts UTF-8 with or without a byte order mark and UTF-16, the default encoding of PowerShell exports.
   * Resilient parsing handling malformed JSON, truncated XML, and invalid encodings with descriptive `HTTP 422` responses instead of unhandled exceptions.
 
 ### 2. Behavioral Host-Based Threat Detection (EDR-Lite)
@@ -69,11 +70,14 @@ Replaces naive substring keyword matching with contextual behavioral indicators:
 * **Ransomware Defense Evasion**: Catches volume shadow copy deletion commands (`vssadmin delete shadows`, `wmic shadowcopy delete`, `wbadmin delete catalog`) (**MITRE T1490**).
 * **Living-off-the-Land (LOLBin) Combinations**: Identifies Base64 encoded PowerShell executions combined with hidden window and download cradle flags (**MITRE T1059.001**), as well as remote payload downloads via `certutil` (**MITRE T1105**).
 * **Credential Dumping & Host Defense Impairment**: Detects memory dumping attacks targeting LSASS (`procdump`, `comsvcs.dll minidump`, `sekurlsa`) (**MITRE T1003**) and firewall disablement via `netsh` (**MITRE T1562.001**).
+* **Windows Event Logs**: Reads new records from the System, Defender and Security logs (failed logons, cleared logs, new services, malware detections). Windows only lets administrators read the Security log; without those rights the scan result says that it was skipped.
 
 ### 3. Explainable Risk Scoring Engine
 Calculates risk on a deterministic 0–100 scale across 4 severity tiers:
 * **LOW** (0–24) | **MEDIUM** (25–49) | **HIGH** (50–74) | **CRITICAL** (75–100)
 * Incorporates baseline event severity, tool rule levels (Wazuh 0–15, Suricata 1–4), frequency multipliers, signature confidence, asset exposure, privilege context, and false-positive dampeners.
+* **Stored Breakdown**: Every alert keeps the factors behind its score, for example `Score 90/100 = 45 (event type baseline) + 30 (repeated activity) + 10 (known attack signature) + 5 (public source address)`.
+* **Bursts**: 30 identical failed logins count as 30 events even though they are stored as one alert. Several failures followed by a successful login become a *Compromised Account* incident (`BRUTE_FORCE_MIN_FAILURES`, default 3).
 * Clamped strictly between 0 and 100 with safe handling of missing, empty, or out-of-bounds parameters (including NaN and Inf confidence inputs).
 
 ### 4. Alert Recurrence Tracking, Deduplication & High-Performance Ingestion
@@ -83,7 +87,7 @@ Calculates risk on a deterministic 0–100 scale across 4 severity tiers:
 * **Closed Alert Non-Merge Isolation**: Alerts previously marked as `RESOLVED` or `FALSE_POSITIVE` are never merged with incoming events, preserving historical incident audit trails and generating clean `OPEN` alerts.
 * **Multi-Field Precision & Whitespace Sanitization**: Evaluates `source_ip`, `destination_ip`, `username`, and `signature`, while sanitizing empty/whitespace usernames to `None` to prevent SQL `NULL` vs `''` matching anomalies.
 * **High-Performance Batched Ingestion**: Uses an in-memory active candidate index for $O(1)$ intra-batch recurrence deduplication combined with bounded chunked database writes (`DB_BATCH_SIZE = 250`).
-* **Atomic Transaction Integrity**: Wraps ingestion, deduplication, and incident correlation in a single database transaction with automatic `db.rollback()` on failure, eliminating partial imports and corrupted database states. Delivered an **8.3x throughput speedup** (~904 to ~7,510 events/sec on 1,000-event datasets).
+* **Atomic Transaction Integrity**: Wraps ingestion, deduplication, and incident correlation in a single database transaction with automatic `db.rollback()` on failure, eliminating partial imports and corrupted database states. The largest accepted import (5,000 events) takes about 4 seconds when every event creates its own alert and incident, and under 1 second when events repeat (Windows 11, SQLite).
 
 ### 5. Automated MITRE ATT&CK® Threat Mapping & Matrix Visualization
 * **Enterprise ATT&CK Matrix Navigator**: Real-time visual matrix heatmap across all 14 standard enterprise tactics (Initial Access through Impact) showing active techniques color-coded by threat urgency (Critical, High, Medium, Low).
@@ -128,9 +132,9 @@ The behavioral detection engine is empirically evaluated using both development 
    Download `SOC_Alert_Analyzer.exe` and `SHA256SUMS.txt` from the [Latest Release](https://github.com/AeintKyiPyarSoe/SOC_Alert_Analyzer/releases).
 
 2. **Verify Cryptographic SHA-256 Integrity**:
-   Verify the downloaded binary against the official checksum before running. The authoritative digest for the verified Windows standalone executable (25,289,272 bytes) is:
+   Verify the downloaded binary against the official checksum before running. The authoritative digest for the verified Windows standalone executable (56,781,155 bytes) is:
    ```text
-   5e848dab2a3e3a97575a88b989cc2ebd48f5fffe0ef566f480f2319d9a2aadd2  SOC_Alert_Analyzer.exe
+   488dfc9696e5c40b24992f170f5a79f52cc9f1b6ad115d44362db988d35c9d5a  SOC_Alert_Analyzer.exe
    ```
 
    * **Method 1: Windows PowerShell**
@@ -197,7 +201,7 @@ cd SOC_Alert_Analyzer
 python -m venv venv
 source venv/bin/activate  # On Windows: .\venv\Scripts\Activate.ps1
 
-# 3. Configure environment
+# 3. Configure environment (optional: without .env, random keys are generated on first start)
 cp .env.example .env
 
 # 4. Install dependencies (or use reproducible lockfile)
@@ -209,6 +213,10 @@ pip install -r requirements.txt
 python launcher.py
 ```
 Open your browser to `http://127.0.0.1:8000`.
+
+* The program reads `.env` from the project folder; the standalone executable reads `%LOCALAPPDATA%\SOC_Alert_Analyzer\.env`. Real environment variables take precedence, and unedited placeholder values from the template are ignored.
+* The database is created and updated at startup. `alembic upgrade head` does the same from the command line.
+* Interactive API documentation: `http://127.0.0.1:8000/docs` (loads its scripts from cdn.jsdelivr.net).
 
 ---
 
@@ -251,7 +259,7 @@ The host security sensor provides passive, non-intrusive network exposure analys
   * **`LAN_ACCESSIBLE`**: Bound to `0.0.0.0` or private RFC 1918 addresses on active LAN adapters. Reachable only within the local subnet.
   * **`INTERNET_EXPOSED`**: Bound to wildcard with an active public routable IPv4/IPv6 address. Confirmed public network reachability.
   * **`HOST_ISOLATED`**: Bound to wildcard with no active non-loopback network adapters.
-* **Passive Posture & Firewall Rule Inspection**: Cross-references local firewall rule state (`RULE_ALLOWED`, `RULE_BLOCKED`, `SERVICE_ENABLED_DEFAULT_BLOCK`, `UNKNOWN`) without launching active or unauthorized port scans.
+* **Passive Posture & Firewall Rule Inspection**: Reads the Windows Firewall rules from the registry, independent of the Windows display language, and reports for each port `ALLOW_RULE_FOUND`, `FILTERED_RULE_FOUND`, `DEFAULT_BLOCK` or `UNKNOWN`, without launching active or unauthorized port scans.
 * **Confidence Indicators**: Findings include explicit confidence ratings (`HIGH`, `MEDIUM`, `LOW`) and reachability inference metadata (`reachability_type="INFERRED_PASSIVE"`).
 * **Defensive ATT&CK Alignment**: Local listening port posture findings are disassociated from ATT&CK `T1046` (Adversary Network Service Discovery), correctly identifying listening sockets as host exposure rather than adversary scanning.
 * **Tailored High-Risk Port Guidance**: Insecure listeners on critical ports (e.g., SMB port 445 bound to wildcard) receive tailored remediation guidance highlighting lateral movement risks and recommending binding to loopback or blocking via firewall.
@@ -260,65 +268,26 @@ The host security sensor provides passive, non-intrusive network exposure analys
 
 ## 🧪 Automated Testing & Quality Verification
 
-The repository maintains an automated pytest test suite (**354 passed, 0 skipped, 0 failed, and 0 warnings** in the latest Windows Python 3.13 test run (86.14% code coverage, enforced >=85% floor). All 10 Playwright Chromium browser scenarios are verified and executed with 0 skips) verifying all defensive security, parsing, session management, CSRF defense, correlation, risk calculation, and production guard logic:
+The repository maintains an automated pytest suite: **464 passed, 0 skipped, 0 failed** on Windows 11 / Python 3.13 with 88.95% code coverage (CI enforces at least 85%). It covers parsing, normalization, risk scoring, correlation, sessions, CSRF defense, the host sensor, database migrations and production guards. 22 of the tests drive the interface in a real Chromium browser through Playwright.
 
 ```powershell
 python -m pytest -v --cov=app --cov-report=term-missing
 ```
 
 ```text
-tests/detection_eval/test_eval_held_out_benchmark.py::test_held_out_behavioral_evaluation_benchmark PASSED
-tests/detection_eval/test_eval_held_out_benchmark.py::test_held_out_ambiguous_and_duplicate_handling PASSED
-tests/detection_eval/test_eval_host_behavioral.py::test_behavioral_detection_evaluation_metrics PASSED
-tests/detection_eval/test_eval_host_behavioral.py::test_eval_false_positive_edge_cases_and_suppression PASSED
-tests/test_api.py::test_html_views PASSED
-tests/test_auth_disabled_security.py::test_is_local_client_unit PASSED
-tests/test_auth_disabled_security.py::test_auth_disabled_mode_rejects_non_local_client PASSED
-tests/test_auth_disabled_security.py::test_auth_disabled_mode_does_not_trust_forwarded_headers PASSED
-tests/test_auth_disabled_security.py::test_auth_disabled_mode_allows_verified_local PASSED
-tests/test_auth_disabled_security.py::test_auth_disabled_startup_rejected_in_production PASSED
-tests/test_auth_disabled_security.py::test_auth_disabled_startup_requires_explicit_opt_in_dev PASSED
-tests/test_auth_endpoints.py::test_login_success_admin_sets_secure_session_and_csrf_cookie PASSED
-tests/test_auth_endpoints.py::test_csrf_protection_on_state_changing_requests PASSED
-tests/test_origin_cors_validation.py::test_origin_validation_positive_allowed PASSED
-tests/test_origin_cors_validation.py::test_origin_validation_negative_untrusted_domains PASSED
-tests/test_origin_cors_validation.py::test_origin_validation_negative_arbitrary_localhost_ports PASSED
-tests/test_origin_cors_validation.py::test_origin_validation_negative_malformed_origins PASSED
-tests/test_session_lifecycle.py::test_session_lifecycle_create_get_revoke PASSED
-tests/test_session_lifecycle.py::test_atomic_session_rotation PASSED
-tests/test_session_lifecycle.py::test_login_rate_limiting_and_pruning PASSED
-tests/test_docker_security_config.py::test_docker_compose_web_port_bound_to_loopback PASSED
-tests/test_docker_security_config.py::test_docker_compose_db_port_not_exposed_to_host PASSED
-tests/test_docker_security_config.py::test_docker_compose_volume_mounts_configured PASSED
-tests/test_docker_security_config.py::test_dockerfile_creates_and_uses_non_root_user PASSED
-tests/test_docker_security_config.py::test_docker_credentials_persist_across_restarts PASSED
-tests/test_endpoint_attack_evaluation.py::test_endpoint_attack_evaluation_benchmark PASSED
-tests/test_endpoint_attack_evaluation.py::test_ground_truth_label_flipping_independence PASSED
-tests/test_endpoint_attack_evaluation.py::test_expected_technique_independence PASSED
-tests/test_network_reachability.py::test_assess_socket_reachability_passive_confidence PASSED
-tests/test_network_reachability.py::test_audit_network_sockets_dissociated_from_t1046 PASSED
-tests/test_sbom_and_lockfile.py::test_sbom_and_lockfile_component_count_parity PASSED
-================ 354 passed, 0 skipped, 0 warnings in 71.39s =================
+===== 464 passed, 0 skipped, 0 warnings =====
 ```
-tests/test_session_lifecycle.py::test_websocket_ticket_lifecycle_and_replay_defense PASSED
-tests/test_detection_resilience.py::test_risk_engine_nan_inf_handling PASSED
-tests/test_detection_resilience.py::test_suricata_parser_anti_false_positive PASSED
-tests/test_detection_resilience.py::test_mitre_mapper_anti_false_positive PASSED
-tests/test_detection_resilience.py::test_correlator_out_of_order_clustering PASSED
-tests/test_stream_websocket.py::test_websocket_origin_validation_unit_tests PASSED
-tests/test_stream_websocket.py::test_websocket_broadcast_filters_real_threats_from_demo_clients PASSED
-tests/test_alert_recurrence.py::test_recurrence_telemetry_origin_isolation PASSED
-tests/test_alert_recurrence.py::test_recurrence_event_timestamp_sliding_window PASSED
-tests/test_alert_recurrence.py::test_recurrence_out_of_order_and_stale_events PASSED
-tests/test_ingestion_performance_and_transactions.py::test_large_batch_ingestion_performance PASSED
-tests/test_ingestion_performance_and_transactions.py::test_transaction_rollback_on_batch_failure PASSED
-tests/test_upload_security.py::test_upload_binary_executable_rejected PASSED
-tests/test_upload_security.py::test_upload_path_traversal_filename_sanitized PASSED
-tests/test_mitre_visualization_and_samples.py::test_sample_alerts_json_validity_and_parsing PASSED
-tests/test_mitre_visualization_and_samples.py::test_mitre_summary_report_generation PASSED
-tests/test_mitre_visualization_and_samples.py::test_mitre_report_api_endpoints PASSED
-============================ 237 passed in 27.34s =============================
-```
+
+The browser tests need Chromium once: `pip install playwright` and `python -m playwright install chromium`.
+
+| Area | Test files |
+| :--- | :--- |
+| Log formats, encodings, false positives | `test_parser_accuracy.py`, `test_detection_resilience.py`, `test_upload_security.py` |
+| Incidents, risk, deduplication, import speed | `test_incident_accuracy.py`, `test_alert_recurrence.py`, `test_ingestion_performance_and_transactions.py` |
+| Host sensor, firewall rules, event logs | `test_host_sensor_accuracy.py`, `test_network_reachability.py`, `test_monitoring_lifecycle.py` |
+| Interface in Chromium | `test_browser_monitoring_ui.py` |
+| Authentication, sessions, origins, log redaction | `test_auth_endpoints.py`, `test_session_lifecycle.py`, `test_origin_cors_validation.py`, `test_security_logging.py` |
+| Configuration, migrations, containers, release files | `test_startup_configuration.py`, `test_database_migrations.py`, `test_docker_security_config.py`, `test_release_manifest_consistency.py` |
 
 ### Continuous Integration (GitHub Actions)
 * Multi-platform test matrix (Ubuntu & Windows across Python 3.11, 3.12, 3.13).
@@ -347,12 +316,13 @@ tests/test_mitre_visualization_and_samples.py::test_mitre_report_api_endpoints P
 │   ├── models/
 │   │   ├── alert.py          # Alert ORM model with composite indexes
 │   │   └── incident.py       # Incident & IncidentAlert junction models
-│   ├── parsers/              # Windows Event, Wazuh, Suricata, Web, Linux parsers
+│   ├── parsers/              # Windows Event, Wazuh, Suricata, Web, Firewall, Linux, mixed JSON parsers
 │   ├── schemas/              # Pydantic request/response validation schemas
 │   ├── security/
 │   │   ├── auth.py           # API key authentication & RBAC dependency
 │   │   ├── correlator.py     # Incident correlation & cross-upload merge engine
 │   │   ├── host_sensor.py    # Native host security sensor & behavioral EDR-Lite
+│   │   ├── ingestion.py      # Shared normalize, deduplicate & correlate pipeline
 │   │   ├── ip_utils.py       # Robust IPv4/IPv6 address classification
 │   │   ├── mitre_mapper.py   # MITRE ATT&CK technique mapping
 │   │   ├── normalizer.py     # Multi-format normalizer & timestamp validator
@@ -360,14 +330,16 @@ tests/test_mitre_visualization_and_samples.py::test_mitre_report_api_endpoints P
 │   │   ├── risk_engine.py    # Explainable 0-100 risk scoring engine
 │   │   ├── session.py        # Cryptographic session manager & CSRF defense
 │   │   ├── simulator.py      # Demonstration live threat stream generator
+│   │   ├── stats.py          # Totals shared by page, API & live stream
 │   │   ├── stream.py         # Thread-safe WebSocket threat stream manager
-│   │   └── upload_security.py# Memory-safe chunked upload & validation handler
+│   │   ├── upload_security.py# Memory-safe chunked upload & validation handler
+│   │   └── windows_firewall.py # Firewall profile & rule reader (registry)
 │   ├── static/               # Nicole’s Security Lab CSS visual tokens & app.js
 │   └── templates/            # Jinja2 dashboard, alerts, incidents, and investigation views
 ├── docs/                     # Specifications, requirements, and architecture docs
 ├── sample_data/              # Realistic Wazuh, Suricata, and Linux log samples
 ├── scripts/                  # Detection evaluation & utility automation scripts
-├── tests/                    # 354 collected pytest tests (354 passed, 0 skipped browser tests; 86.14% Windows Python 3.13 coverage, >=85% CI floor)
+├── tests/                    # 464 collected pytest tests (464 passed, 0 skipped; 88.95% coverage, >=85% CI floor)
 ├── .env.example              # Environment variables template
 ├── docker-compose.yml        # Multi-container hardened setup
 ├── Dockerfile                # Non-root container build file
@@ -393,7 +365,8 @@ tests/test_mitre_visualization_and_samples.py::test_mitre_report_api_endpoints P
    * The correlation engine uses a configurable sliding time window (`CORRELATION_WINDOW_SECONDS = 300` by default) to aggregate burst activity into incidents.
    * It is optimized for local workstation triage, tier-1 SOC analysis, and demonstration drills. It is not designed to replace distributed Big Data SIEM architectures (e.g., Splunk Enterprise, Elastic Security, Microsoft Sentinel) handling tens of thousands of continuous events per second across multi-thousand endpoint fleets.
 3. **Log Format Ingestion Boundaries**:
-   * Supported formats include JSON (Wazuh, Suricata EVE), CSV, Apache/Nginx combined access logs, Syslog BSD/RFC 5424, and Windows Event XML/JSON.
+   * Supported: Wazuh and Suricata EVE JSON, JSON Lines (`.jsonl`, `.ndjson`), CSV, Apache/Nginx/IIS access logs, Linux authentication logs, UFW, iptables, Windows Firewall and pfSense/OPNsense logs, and Windows events as XML or JSON (including evtx_dump and Winlogbeat layouts). One JSON file may mix records of several tools.
+   * Allowed firewall traffic and ordinary web requests are not alerts and are skipped. An upload is limited to 25 MB and 5,000 events.
    * Proprietary binary event logs (`.evtx`) must be converted to XML or JSON prior to ingestion.
 4. **Standalone Packaging, Antivirus Heuristics & Build Determinism**:
    * Single-file Windows executables generated via PyInstaller bundle a self-extracting Python runtime. Heuristic antivirus scanners without vendor signatures may occasionally issue generic "Unknown Publisher" or "Heur.BZC" warnings.

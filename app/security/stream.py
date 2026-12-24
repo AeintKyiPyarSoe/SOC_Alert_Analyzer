@@ -680,13 +680,15 @@ class ThreatStreamManager:
         async with self._lock:
             current_connections = list(self.active_connections.items())
 
-        msg_origin = message.get("origin") or message.get("alert", {}).get("telemetry_origin", "")
         msg_type = message.get("type", "")
+        alert = message.get("alert") if isinstance(message.get("alert"), dict) else {}
+        origins = {o for o in (message.get("origin"), alert.get("telemetry_origin")) if o}
 
+        # Allow-list: everything that is not explicitly demonstration data is sensitive.
+        # This also covers imported logs, security drills and messages without an origin.
         is_sensitive = (
-            msg_origin in ("HOST_TELEMETRY", "REAL_THREAT")
+            origins != {"SIMULATED_DEMO"}
             or msg_type in ("REAL_THREAT", "HOST_AUDIT", "HOST_TELEMETRY")
-            or (msg_type == "HEARTBEAT" and not message.get("sanitized", False))
         )
 
         for connection, user in current_connections:

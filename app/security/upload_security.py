@@ -1,3 +1,4 @@
+import codecs
 import re
 from pathlib import Path
 from typing import Tuple
@@ -100,16 +101,27 @@ class SecureUploadHandler:
 
         raw_bytes = b"".join(chunks)
 
+        # Windows tools (Notepad "Unicode", PowerShell 5.1 redirection, wevtutil) write UTF-16 with a BOM
+        if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encoding = "utf-16"
+        else:
+            encoding = "utf-8-sig"
+
         # Check for null bytes indicating binary content disguised as log
-        if b"\x00" in raw_bytes[:1024]:
+        if encoding != "utf-16" and b"\x00" in raw_bytes[:1024]:
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                 detail="File contains binary null bytes and cannot be parsed as text security logs."
             )
 
         try:
-            content = raw_bytes.decode("utf-8")
+            content = raw_bytes.decode(encoding)
         except UnicodeDecodeError:
+            if encoding == "utf-16":
+                raise HTTPException(
+                    status_code=422,
+                    detail="File starts with a UTF-16 marker but is not valid UTF-16 text."
+                )
             # Fallback to latin-1 / cp1252 if UTF-8 fails for older Windows logs
             try:
                 content = raw_bytes.decode("latin-1")

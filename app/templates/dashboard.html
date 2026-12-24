@@ -146,7 +146,7 @@
                 </button>
                 <button type="button" class="status-pill-btn" data-status="reviewed">
                     <span>Reviewed</span>
-                    <span class="status-pill-count" id="status-count-reviewed">{{ stats.resolved_count }}</span>
+                    <span class="status-pill-count" id="status-count-reviewed">{{ stats.resolved_count + stats.false_positive_count }}</span>
                 </button>
             </div>
 
@@ -165,6 +165,7 @@
                     <option value="wazuh">Wazuh</option>
                     <option value="suricata">Suricata</option>
                     <option value="firewall">Firewall</option>
+                    <option value="web">Web Access</option>
                     <option value="linux">Linux Auth</option>
                 </select>
 
@@ -232,6 +233,8 @@
     </div>
 </aside>
 {% endif %}
+
+<script id="initial-stats" type="application/json">{{ stats | tojson }}</script>
 
 <!-- Real Host Alerts Data Injected from Server Database -->
 <script id="initial-real-alerts" type="application/json">

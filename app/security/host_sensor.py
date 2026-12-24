@@ -1,5 +1,5 @@
+import hashlib
 import os
-import sys
 import time
 import threading
 import socket
@@ -13,14 +13,16 @@ from typing import List, Dict, Any, Optional, Set
 
 import psutil
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_, desc, func
 
 from app.config import settings
 from app.database.connection import SessionLocal
 from app.models.alert import Alert
-from app.models.incident import Incident
+from app.models.incident import Incident, IncidentAlert
 from app.security.normalizer import AlertNormalizer
 from app.security.correlator import IncidentCorrelator
+from app.security.ingestion import AlertIngestor
+from app.security.stats import dashboard_stats
+from app.security import windows_firewall
 from app.security.stream import stream_manager
 from app.security.ip_utils import IPClassifier
 
@@ -66,7 +68,10 @@ class HostSecuritySensor:
         "vssadmin delete shadows", "wmic shadowcopy delete", "wbadmin delete catalog"
     ]
     CREDENTIAL_DUMPING_PATTERNS = [
-        "procdump -ma lsass", "comsvcs.dll minidump", "sekurlsa"
+        ("procdump lsass", re.compile(r"\bprocdump(?:64)?a?\b.*\blsass\b")),
+        # rundll32 separates the DLL and its export with a comma, a space, or both; #24 is MiniDump
+        ("comsvcs.dll minidump", re.compile(r"\bcomsvcs(?:\.dll)?[\"']?[\s,]+(?:minidump|#\+?0*24)\b")),
+        ("sekurlsa", re.compile(r"\bsekurlsa\b")),
     ]
     DISCOVERY_BURST_COMMANDS = [
         "whoami /priv", "net localgroup administrators", "quser", "ipconfig /all"
@@ -74,6 +79,14 @@ class HostSecuritySensor:
 
     # Process masquerading targets
     SYSTEM32_NAMES: Set[str] = {"svchost.exe", "lsass.exe", "csrss.exe", "smss.exe", "services.exe"}
+
+    # Windows events collected during full audits. The Security log is only readable by administrators.
+    EVENT_LOG_QUERIES = (
+        ("System", (104, 7045)),
+        ("Security", (1102, 4625, 4698, 4720, 4728, 4732)),
+        ("Microsoft-Windows-Windows Defender/Operational", (1116, 1117)),
+    )
+    MAX_EVENTS_PER_LOG = 50
 
     # Configurable process suppressions (e.g. approved maintenance scripts, backup agents)
     PROCESS_SUPPRESSIONS: Set[str] = set()
@@ -90,7 +103,10 @@ class HostSecuritySensor:
         self.os_type = platform.system()  # 'Windows', 'Linux', 'Darwin'
         self.hostname = platform.node()
         self.seen_signatures: Dict[str, datetime] = {}
-        self.last_log_poll_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        self.last_log_poll_time = datetime.now(timezone.utc) - timedelta(minutes=15)
+        self.security_log_accessible: Optional[bool] = None
+        # Per-thread record of what the running audit has marked as seen
+        self._run = threading.local()
         try:
             self.known_pids: Set[int] = set(psutil.pids())
         except Exception:
@@ -182,7 +198,9 @@ class HostSecuritySensor:
         pruning stale entries to prevent unbounded memory growth and handle recurrences.
         """
         now = datetime.now(timezone.utc)
-        window = max_age_seconds if max_age_seconds is not None else getattr(settings, "DEDUP_WINDOW_SECONDS", 300)
+        # Report a continuing condition slightly before the alert deduplication window ends. With
+        # equal windows it would arrive just too late and create a new alert every few minutes.
+        window = max_age_seconds if max_age_seconds is not None else settings.DEDUP_WINDOW_SECONDS * 0.8
 
         # Periodic pruning if signature cache grows
         if len(self.seen_signatures) > 3000:
@@ -193,6 +211,9 @@ class HostSecuritySensor:
         if last_seen and (now - last_seen).total_seconds() < window:
             return True
 
+        marked = getattr(self._run, "marked", None)
+        if marked is not None:
+            marked.append((sig, last_seen))
         self.seen_signatures[sig] = now
         return False
 
@@ -360,7 +381,7 @@ class HostSecuritySensor:
                             "source_type": "Host_Process_Sensor",
                             "telemetry_origin": "HOST_TELEMETRY",
                             "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "event_type": "windows_log_cleared",
+                            "event_type": "inhibit_system_recovery",
                             "mitre_technique": "T1490",
                             "description": f"Inhibit System Recovery: Attempt to purge backup/shadow copies: '{kw}' (PID: {pid})",
                             "source_ip": "127.0.0.1",
@@ -406,8 +427,8 @@ class HostSecuritySensor:
                         })
 
             # 7. Behavioral: Memory / Credential Dumping Commands (T1003)
-            for cred_pattern in self.CREDENTIAL_DUMPING_PATTERNS:
-                if cred_pattern in cleaned_cmd or cred_pattern in cmdline or ("procdump" in name and "-ma" in cmdline):
+            for cred_pattern, cred_regex in self.CREDENTIAL_DUMPING_PATTERNS:
+                if cred_regex.search(cmdline) or cred_regex.search(cleaned_cmd):
                     sig = f"cred_dump_{cred_pattern}_{pid}_{create_time}"
                     if not self._is_signature_seen_recent(sig):
                         events.append({
@@ -522,70 +543,69 @@ class HostSecuritySensor:
             "memory_usage_percent": mem.percent,
             "local_ips": local_ips,
             "process_count": len(psutil.pids()),
-            "monitoring_active": stream_manager.host_monitoring_active
+            "monitoring_active": stream_manager.host_monitoring_active,
+            "security_log_accessible": self.security_log_accessible
         }
 
     def is_firewall_enabled(self) -> Optional[bool]:
-        """Returns True if the host firewall is enabled, False if disabled, None if indeterminate."""
+        """Returns True if the host firewall is enabled, False if any profile is disabled, None if indeterminate."""
         if self.os_type == "Windows":
-            try:
-                res = subprocess.run(
-                    ["netsh", "advfirewall", "show", "allprofiles"],
-                    capture_output=True,
-                    text=True,
-                    timeout=3
-                )
-                output = res.stdout or ""
-                if "State                                 OFF" in output:
-                    return False
-                if "State                                 ON" in output:
-                    return True
-            except Exception:
-                pass
+            states = windows_firewall.profile_states()
+            if any(state is False for state in states.values()):
+                return False
+            if any(state is True for state in states.values()):
+                return True
         elif self.os_type == "Linux":
-            try:
-                res = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=2)
-                out = (res.stdout or "").lower()
-                if "status: active" in out:
-                    return True
-                if "status: inactive" in out:
-                    return False
-            except Exception:
-                pass
+            out = self._ufw_status()
+            if "status: active" in out:
+                return True
+            if "status: inactive" in out:
+                return False
         return None
 
-    def inspect_port_firewall_rule(self, port: int, protocol: str = "TCP") -> Dict[str, Any]:
+    @staticmethod
+    def _ufw_status() -> str:
+        try:
+            res = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=3)
+            return (res.stdout or "").lower()
+        except Exception as e:
+            logger.debug(f"ufw status not available: {e}")
+            return ""
+
+    def inspect_port_firewall_rule(self, port: int, protocol: str = "TCP", exe: Optional[str] = None) -> Dict[str, Any]:
         """
-        Inspects specific local host firewall rules for the designated port and protocol.
-        Returns rule_status ("FILTERED_RULE_FOUND", "ALLOW_RULE_FOUND", "UNKNOWN") and confidence.
-        Passive check; falls back safely to UNKNOWN if permissions are insufficient.
+        Inspects local host firewall rules for the designated port and protocol.
+        Returns rule_status and confidence. rule_status is one of:
+          - FILTERED_RULE_FOUND: an active rule blocks the port
+          - ALLOW_RULE_FOUND: an active rule (or an allow-by-default policy) opens the port
+          - DEFAULT_BLOCK: no rule matches and the firewall blocks unmatched inbound traffic
+          - UNKNOWN: rules could not be read
         """
         if self.os_type == "Windows":
-            try:
-                res = subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "dir=in"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2
-                )
-                output = res.stdout or ""
-                port_str = str(port)
-                if re.search(rf"LocalPort:\s*([0-9,\-\s]*\b{port_str}\b)", output, re.IGNORECASE):
-                    return {"rule_status": "FILTERED_RULE_FOUND", "confidence": "HIGH", "detail": f"Firewall rule detected matching port {port}."}
-            except Exception:
-                pass
+            result = windows_firewall.inspect_port(port, protocol, exe)
+            if result == "BLOCK":
+                return {"rule_status": "FILTERED_RULE_FOUND", "confidence": "HIGH", "detail": f"An active firewall rule blocks port {port}."}
+            if result in ("ALLOW", "DEFAULT_ALLOW"):
+                return {"rule_status": "ALLOW_RULE_FOUND", "confidence": "HIGH", "detail": f"The firewall allows inbound traffic to port {port}."}
+            if result == "DEFAULT_BLOCK":
+                return {"rule_status": "DEFAULT_BLOCK", "confidence": "HIGH", "detail": f"No rule opens port {port}; unmatched inbound traffic is blocked."}
         elif self.os_type == "Linux":
             try:
-                res = subprocess.run(["iptables", "-L", "-n"], capture_output=True, text=True, timeout=2)
-                out = res.stdout or ""
-                if f":{port} " in out or f"dpt:{port}" in out:
-                    return {"rule_status": "FILTERED_RULE_FOUND", "confidence": "HIGH", "detail": f"iptables rule detected for port {port}."}
-            except Exception:
-                pass
+                res = subprocess.run(["iptables", "-L", "INPUT", "-n"], capture_output=True, text=True, timeout=2)
+                for line in (res.stdout or "").splitlines():
+                    # Rules are evaluated in order: the first match decides
+                    if re.search(rf"\bdpts?:{port}\b", line) and protocol.lower() in line.lower():
+                        action = line.split()[0].upper()
+                        if action in ("DROP", "REJECT"):
+                            return {"rule_status": "FILTERED_RULE_FOUND", "confidence": "HIGH", "detail": f"iptables blocks port {port}."}
+                        if action == "ACCEPT":
+                            return {"rule_status": "ALLOW_RULE_FOUND", "confidence": "HIGH", "detail": f"iptables accepts port {port}."}
+            except Exception as e:
+                logger.debug(f"iptables rules not available: {e}")
 
         return {"rule_status": "UNKNOWN", "confidence": "LOW", "detail": "Specific firewall rule not found or indeterminate; relying on global firewall posture."}
 
-    def assess_socket_reachability(self, ip: str, port: int) -> Dict[str, Any]:
+    def assess_socket_reachability(self, ip: str, port: int, exe: Optional[str] = None) -> Dict[str, Any]:
         """
         Distinguishes listening socket binding from confirmed network reachability.
         Evaluates interface assignments, routability, and firewall posture passively.
@@ -621,14 +641,17 @@ class HostSecuritySensor:
 
         # Inspect firewall posture & specific rule status
         fw_active = self.is_firewall_enabled()
-        rule_info = self.inspect_port_firewall_rule(port)
+        rule_info = self.inspect_port_firewall_rule(port, exe=exe)
         fw_rule_status = rule_info.get("rule_status", "UNKNOWN")
 
         if fw_active is False:
             fw_mitigation = "UNFILTERED_EXPOSED"
             fw_confidence = "HIGH"
         elif fw_active is True:
-            if fw_rule_status == "FILTERED_RULE_FOUND":
+            if fw_rule_status == "ALLOW_RULE_FOUND":
+                fw_mitigation = "ALLOWED_BY_RULE"
+                fw_confidence = "HIGH"
+            elif fw_rule_status in ("FILTERED_RULE_FOUND", "DEFAULT_BLOCK"):
                 fw_mitigation = "FILTERED"
                 fw_confidence = "HIGH"
             else:
@@ -724,11 +747,15 @@ class HostSecuritySensor:
                         service_name, reason = self.HIGH_RISK_PORTS[port]
 
                         proc_name = "Unknown"
+                        proc_exe = None
                         if conn.pid:
                             try:
-                                proc_name = psutil.Process(conn.pid).name()
+                                proc = psutil.Process(conn.pid)
+                                proc_name = proc.name()
+                                proc_exe = proc.exe() or None
                             except Exception:
-                                proc_name = "Unknown (Inaccessible)"
+                                if proc_name == "Unknown":
+                                    proc_name = "Unknown (Inaccessible)"
                         else:
                             proc_name = "System / Inaccessible"
 
@@ -737,10 +764,9 @@ class HostSecuritySensor:
                         if port in (8080, 8000) and any(d in proc_lower for d in ["python", "uvicorn", "code", "node"]):
                             continue
 
-                        reach = self.assess_socket_reachability(ip, port)
-
                         sig = f"listen_{port}_{conn.pid}"
                         if not self._is_signature_seen_recent(sig):
+                            reach = self.assess_socket_reachability(ip, port, exe=proc_exe)
                             reach_reach = reach.get("reachability", "UNKNOWN")
                             reach_tier = reach.get("exposure_tier", "LOW")
                             reach_fw = reach.get("firewall_mitigation", "UNKNOWN")
@@ -807,279 +833,206 @@ class HostSecuritySensor:
 
     def audit_firewall_posture(self) -> List[Dict[str, Any]]:
         """Audits host firewall status on Windows or Linux."""
-        events = []
+        description = raw_log = None
         if self.os_type == "Windows":
-            try:
-                res = subprocess.run(
-                    ["netsh", "advfirewall", "show", "allprofiles"],
-                    capture_output=True,
-                    text=True,
-                    timeout=4
+            states = windows_firewall.profile_states()
+            disabled = [name for name, state in states.items() if state is False]
+            if disabled:
+                description = (
+                    f"Windows Defender Firewall is disabled on one or more profiles ({', '.join(disabled)}), "
+                    f"exposing device network ports."
                 )
-                output = res.stdout or ""
-                if "State                                 OFF" in output:
-                    sig = "win_firewall_off"
-                    if not self._is_signature_seen_recent(sig):
-                        events.append({
-                            "source_type": "Host_Security_Posture",
-                            "telemetry_origin": "HOST_TELEMETRY",
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "event_type": "host_firewall_disabled",
-                            "mitre_technique": "T1562.004",
-                            "description": "Windows Defender Firewall is disabled on one or more profiles, exposing device network ports.",
-                            "source_ip": "127.0.0.1",
-                            "destination_ip": None,
-                            "raw_log": output[:300]
-                        })
-            except Exception as e:
-                logger.debug(f"Firewall check failed: {e}")
-
+                raw_log = " | ".join(
+                    f"{name} profile: {'UNKNOWN' if state is None else 'ON' if state else 'OFF'}"
+                    for name, state in states.items()
+                )
         elif self.os_type == "Linux":
-            try:
-                res = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=3)
-                if "inactive" in (res.stdout or "").lower():
-                    sig = "linux_ufw_inactive"
-                    if not self._is_signature_seen_recent(sig):
-                        events.append({
-                            "source_type": "Host_Security_Posture",
-                            "telemetry_origin": "HOST_TELEMETRY",
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "event_type": "host_firewall_disabled",
-                            "mitre_technique": "T1562.004",
-                            "description": "Linux UFW firewall is currently inactive.",
-                            "source_ip": "127.0.0.1",
-                            "destination_ip": None,
-                            "raw_log": res.stdout
-                        })
-            except Exception:
-                pass
+            raw_log = self._ufw_status()
+            if "status: inactive" in raw_log:
+                description = "Linux UFW firewall is currently inactive."
 
-        return events
+        if not description or self._is_signature_seen_recent(f"firewall_off_{description}"):
+            return []
+        return [{
+            "source_type": "Host_Security_Posture",
+            "telemetry_origin": "HOST_TELEMETRY",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event_type": "host_firewall_disabled",
+            "mitre_technique": "T1562.004",
+            "description": description,
+            "source_ip": "127.0.0.1",
+            "destination_ip": None,
+            "raw_log": raw_log
+        }]
+
+    def _event_log_command(self, since: datetime) -> str:
+        """
+        Builds the PowerShell query. Events are exported as XML because their field names,
+        unlike the rendered message, do not depend on the display language of Windows.
+        """
+        queries = "; ".join(
+            f"@{{LogName='{log}';Id={','.join(str(i) for i in ids)}}}" for log, ids in self.EVENT_LOG_QUERIES
+        )
+        return (
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+            f"$since=[datetime]::Parse('{since.isoformat()}').ToLocalTime(); "
+            f"foreach($q in @({queries})) {{ $q.StartTime=$since; "
+            f"try {{ Get-WinEvent -FilterHashtable $q -MaxEvents {self.MAX_EVENTS_PER_LOG} -ErrorAction Stop | "
+            "ForEach-Object { $_.ToXml() } } catch {} }; "
+            # Without administrator rights Get-WinEvent reports "no events found" for the Security log
+            # instead of an access error, so open the log once to find out whether it is readable
+            "try { (New-Object Diagnostics.Eventing.Reader.EventLogReader('Security')).Dispose(); "
+            "'<!-- readable:Security -->' } catch {}"
+        )
 
     def audit_event_logs(self) -> List[Dict[str, Any]]:
-        """Queries recent Windows System/Application logs for critical security events."""
-        events = []
+        """Collects security-relevant Windows events recorded since the previous poll."""
         if self.os_type != "Windows":
-            return events
+            return []
 
+        poll_started = datetime.now(timezone.utc)
+        # Overlap the previous poll: events can become readable slightly after their timestamp
+        since = self.last_log_poll_time - timedelta(seconds=30)
         try:
-            ps_cmd = (
-                "$cutoff = (Get-Date).AddMinutes(-15); "
-                "Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$cutoff; Id=7045,104} -MaxEvents 5 -ErrorAction SilentlyContinue | "
-                "Select-Object Id, TimeCreated, Message | ConvertTo-Json"
-            )
             res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", self._event_log_command(since)],
                 capture_output=True,
-                text=True,
-                timeout=5
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
-            out = res.stdout.strip()
-            if out and (out.startswith("{") or out.startswith("[")):
-                from app.parsers.windows_event import WindowsEventParser
-                parser = WindowsEventParser()
-                parsed = parser.parse(out)
-                for ev in parsed:
-                    sig = f"winevent_{ev.get('event_id')}_{ev.get('timestamp')}"
-                    if not self._is_signature_seen_recent(sig):
-                        ev["telemetry_origin"] = "HOST_TELEMETRY"
-                        events.append(ev)
         except Exception as e:
+            # The poll time is not advanced, so the next audit covers this period again
             logger.debug(f"Event log check failed: {e}")
+            return []
 
+        out = (res.stdout or "").strip()
+        accessible = "readable:Security" in out
+        if self.security_log_accessible is None and not accessible:
+            logger.info("Windows Security log is not readable without administrator rights; failed logons are not monitored.")
+        self.security_log_accessible = accessible
+
+        from app.parsers.windows_event import WindowsEventParser
+        events = []
+        for ev in WindowsEventParser().parse(re.sub(r"<!--.*?-->", "", out)):
+            fingerprint = hashlib.sha256(str(ev.get("raw_log")).encode("utf-8", "replace")).hexdigest()
+            if self._is_signature_seen_recent(f"winevent_{fingerprint}", max_age_seconds=3600):
+                continue
+            ev["telemetry_origin"] = "HOST_TELEMETRY"
+            # A restart reads the last minutes again: do not count stored events twice
+            ev["replayed_source"] = True
+            events.append(ev)
+        self.last_log_poll_time = poll_started
         return events
+
+    @staticmethod
+    def affected_incidents(db: Session, alerts: List[Alert]) -> List[Incident]:
+        """Incidents that contain at least one of the given alerts."""
+        ids = [a.id for a in alerts]
+        if not ids:
+            return []
+        return (
+            db.query(Incident)
+            .join(IncidentAlert, IncidentAlert.incident_id == Incident.id)
+            .filter(IncidentAlert.alert_id.in_(ids))
+            .distinct()
+            .all()
+        )
+
+    def _discard_run(self, db: Session) -> List[Alert]:
+        """
+        Rolls back a cancelled audit and forgets what it marked as seen. Otherwise the findings
+        would neither be stored now nor be reported by the next audit.
+        """
+        db.rollback()
+        for sig, previous in reversed(getattr(self._run, "marked", None) or []):
+            if previous is None:
+                self.seen_signatures.pop(sig, None)
+            else:
+                self.seen_signatures[sig] = previous
+        baseline = getattr(self._run, "baseline", None)
+        if baseline:
+            self.known_pids, self.known_startup_files, self.last_log_poll_time = baseline
+        self._run.marked = self._run.baseline = None
+        return []
 
     def _ingest_events(self, raw_events: List[Dict[str, Any]], db: Session, check_active: bool = False, generation: Optional[int] = None) -> List[Alert]:
         """Deduplicates, normalizes, persists security alerts, and triggers correlation."""
         current_gen = generation if generation is not None else self.scan_generation
-        if check_active and self.is_scan_cancelled(current_gen):
-            db.rollback()
-            return []
 
-        created_alerts = []
+        def cancelled() -> bool:
+            return check_active and self.is_scan_cancelled(current_gen)
+
+        ingestor = AlertIngestor(db, default_origin="HOST_TELEMETRY")
         for raw in raw_events:
-            if check_active and self.is_scan_cancelled(current_gen):
-                db.rollback()
-                return []
-            normalized = AlertNormalizer.normalize(raw)
-            ev_ts = normalized["timestamp"]
-            if ev_ts.tzinfo is None:
-                ev_ts = ev_ts.replace(tzinfo=timezone.utc)
+            if cancelled():
+                return self._discard_run(db)
+            ingestor.add(raw)
 
-            # Deduplicate: if an identical OPEN alert already exists within the sliding time window, update recurrence tracking
-            dedup_window = getattr(settings, "DEDUP_WINDOW_SECONDS", 300)
-            window_start = ev_ts - timedelta(seconds=dedup_window)
-            window_end = ev_ts + timedelta(seconds=dedup_window)
-            origin = normalized.get("telemetry_origin") or "HOST_TELEMETRY"
-            origin_filter = (
-                or_(Alert.telemetry_origin == origin, Alert.telemetry_origin.is_(None))
-                if origin == "HISTORICAL_LOG"
-                else (Alert.telemetry_origin == origin)
-            )
-            existing = db.query(Alert).filter(
-                origin_filter,
-                Alert.event_type == normalized["event_type"],
-                Alert.description == normalized["description"],
-                Alert.source_type == normalized["source_type"],
-                Alert.source_ip == normalized.get("source_ip"),
-                Alert.destination_ip == normalized.get("destination_ip"),
-                Alert.username == normalized.get("username"),
-                Alert.status == "OPEN",
-                or_(
-                    Alert.last_seen >= window_start,
-                    and_(Alert.last_seen.is_(None), Alert.timestamp >= window_start)
-                ),
-                or_(
-                    Alert.first_seen <= window_end,
-                    and_(Alert.first_seen.is_(None), Alert.timestamp <= window_end)
-                )
-            ).order_by(
-                desc(func.coalesce(Alert.last_seen, Alert.timestamp))
-            ).first()
-            if existing:
-                existing.occurrence_count = (existing.occurrence_count or 1) + 1
-                curr_first = existing.first_seen or existing.timestamp or ev_ts
-                if curr_first.tzinfo is None:
-                    curr_first = curr_first.replace(tzinfo=timezone.utc)
-                curr_last = existing.last_seen or existing.timestamp or ev_ts
-                if curr_last.tzinfo is None:
-                    curr_last = curr_last.replace(tzinfo=timezone.utc)
-                existing.first_seen = min(curr_first, ev_ts)
-                existing.last_seen = max(curr_last, ev_ts)
-                db.flush()
-                continue
-
-            alert = Alert(
-                id=uuid.uuid4(),
-                timestamp=normalized["timestamp"],
-                is_valid_timestamp=normalized.get("is_valid_timestamp", True),
-                source_type=normalized["source_type"],
-                telemetry_origin=normalized.get("telemetry_origin", "HOST_TELEMETRY"),
-                event_type=normalized["event_type"],
-                description=normalized["description"],
-                source_ip=normalized["source_ip"],
-                destination_ip=normalized["destination_ip"],
-                source_port=normalized["source_port"],
-                destination_port=normalized["destination_port"],
-                username=normalized["username"],
-                severity=normalized["severity"],
-                risk_score=normalized["risk_score"],
-                mitre_technique=normalized["mitre_technique"],
-                status="OPEN",
-                raw_log=normalized.get("raw_log"),
-                occurrence_count=1,
-                first_seen=normalized["timestamp"],
-                last_seen=normalized["timestamp"]
-            )
-            db.add(alert)
-            db.flush()
-            created_alerts.append(alert)
-
-        is_manual = not check_active
-        if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
+        if cancelled():
             logger.info("Host monitoring was paused or cancelled during audit; discarding in-flight findings and rolling back.")
+            return self._discard_run(db)
+
+        if raw_events:
+            # Correlate alerts in the same transaction
+            ingestor.correlate()
+            if cancelled():
+                logger.info("Host monitoring was paused or cancelled before commit; rolling back alerts and incidents.")
+                return self._discard_run(db)
+            db.commit()
+
+        return ingestor.created
+
+    def _run_audits(self, audits: List[str], db: Session, check_active: bool, generation: Optional[int]) -> List[Alert]:
+        """Runs the named audit methods in order, stopping as soon as an automatic scan is cancelled."""
+        current_gen = generation if generation is not None else self.scan_generation
+        is_manual = not check_active
+        if self.is_scan_cancelled(current_gen, is_manual=is_manual):
             db.rollback()
             return []
 
-        if created_alerts:
-            # Correlate alerts in the same transaction
-            IncidentCorrelator.correlate_alerts(db, commit=False)
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                logger.info("Host monitoring was paused or cancelled before commit; rolling back alerts and incidents.")
-                db.rollback()
-                return []
-            db.commit()
-        elif raw_events:
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            db.commit()
+        with self._worker_lock:
+            self._active_workers += 1
+            if check_active:
+                self._active_automatic_workers += 1
+            else:
+                self._active_manual_workers += 1
 
-        return created_alerts
+        self._run.marked = []
+        self._run.baseline = (self.known_pids, self.known_startup_files, self.last_log_poll_time)
+        try:
+            raw_events: List[Dict[str, Any]] = []
+            for name in audits:
+                raw_events.extend(getattr(self, name)())
+                if self.is_scan_cancelled(current_gen, is_manual=is_manual):
+                    return self._discard_run(db)
+            return self._ingest_events(raw_events, db, check_active=check_active, generation=current_gen)
+        except Exception:
+            self._discard_run(db)
+            raise
+        finally:
+            self._run.marked = self._run.baseline = None
+            with self._worker_lock:
+                self._active_workers = max(0, self._active_workers - 1)
+                if check_active:
+                    self._active_automatic_workers = max(0, self._active_automatic_workers - 1)
+                else:
+                    self._active_manual_workers = max(0, self._active_manual_workers - 1)
 
     def run_fast_audit(self, db: Session, check_active: bool = False, generation: Optional[int] = None) -> List[Alert]:
         """Runs fast, sub-second differential checks on new processes, active sockets, and startup folder."""
-        current_gen = generation if generation is not None else self.scan_generation
-        is_manual = not check_active
-        if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-            db.rollback()
-            return []
-
-        with self._worker_lock:
-            self._active_workers += 1
-            if check_active:
-                self._active_automatic_workers += 1
-            else:
-                self._active_manual_workers += 1
-
-        try:
-            raw_events = []
-            raw_events.extend(self.audit_new_processes())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            raw_events.extend(self.audit_network_sockets())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            raw_events.extend(self.audit_startup_folder())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            return self._ingest_events(raw_events, db, check_active=check_active, generation=current_gen)
-        finally:
-            with self._worker_lock:
-                self._active_workers = max(0, self._active_workers - 1)
-                if check_active:
-                    self._active_automatic_workers = max(0, self._active_automatic_workers - 1)
-                else:
-                    self._active_manual_workers = max(0, self._active_manual_workers - 1)
+        return self._run_audits(
+            ["audit_new_processes", "audit_network_sockets", "audit_startup_folder"],
+            db, check_active, generation
+        )
 
     def run_full_audit(self, db: Session, check_active: bool = False, generation: Optional[int] = None) -> List[Alert]:
         """Runs all live host security audits, normalizes findings, commits to DB, and correlates."""
-        current_gen = generation if generation is not None else self.scan_generation
-        is_manual = not check_active
-        if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-            db.rollback()
-            return []
-
-        with self._worker_lock:
-            self._active_workers += 1
-            if check_active:
-                self._active_automatic_workers += 1
-            else:
-                self._active_manual_workers += 1
-
-        try:
-            raw_events = []
-            raw_events.extend(self.audit_processes())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            raw_events.extend(self.audit_network_sockets())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            raw_events.extend(self.audit_startup_folder())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            raw_events.extend(self.audit_firewall_posture())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            raw_events.extend(self.audit_event_logs())
-            if check_active and self.is_scan_cancelled(current_gen, is_manual=is_manual):
-                db.rollback()
-                return []
-            return self._ingest_events(raw_events, db, check_active=check_active, generation=current_gen)
-        finally:
-            with self._worker_lock:
-                self._active_workers = max(0, self._active_workers - 1)
-                if check_active:
-                    self._active_automatic_workers = max(0, self._active_automatic_workers - 1)
-                else:
-                    self._active_manual_workers = max(0, self._active_manual_workers - 1)
+        return self._run_audits(
+            ["audit_processes", "audit_network_sockets", "audit_startup_folder", "audit_firewall_posture", "audit_event_logs"],
+            db, check_active, generation
+        )
 
     def run_test_drill(self, db: Session) -> Dict[str, Any]:
         """
@@ -1165,7 +1118,6 @@ async def real_host_monitor_loop():
     """
     logger.info("Real Host Security Sensor real-time monitoring loop started (2.0s tick).")
     import asyncio
-    from sqlalchemy import func
 
     # Initial short delay for app startup
     await asyncio.sleep(2)
@@ -1194,23 +1146,8 @@ async def real_host_monitor_loop():
                         if not alerts:
                             return [], [], {}
 
-                        incidents = IncidentCorrelator.correlate_alerts(db_worker)
-                        total_alerts = db_worker.query(func.count(Alert.id)).scalar() or 0
-                        total_incidents = db_worker.query(func.count(Incident.id)).scalar() or 0
-                        sev_counts = dict(db_worker.query(Alert.severity, func.count(Alert.id)).group_by(Alert.severity).all())
-                        status_counts = dict(db_worker.query(Alert.status, func.count(Alert.id)).group_by(Alert.status).all())
-
-                        stats_dict = {
-                            "total_alerts": total_alerts,
-                            "critical_count": sev_counts.get("CRITICAL", 0),
-                            "high_count": sev_counts.get("HIGH", 0),
-                            "medium_count": sev_counts.get("MEDIUM", 0),
-                            "low_count": sev_counts.get("LOW", 0),
-                            "open_count": status_counts.get("OPEN", 0),
-                            "investigating_count": status_counts.get("INVESTIGATING", 0),
-                            "resolved_count": status_counts.get("RESOLVED", 0),
-                            "total_incidents": total_incidents
-                        }
+                        incidents = host_sensor.affected_incidents(db_worker, alerts)
+                        stats_dict = dashboard_stats(db_worker)
                         alert_dicts = [
                             {
                                 "id": str(a.id),
@@ -1254,13 +1191,14 @@ async def real_host_monitor_loop():
                     initial_full_done = True
 
                 if alert_payloads and stream_manager.host_monitoring_active and not host_sensor.is_scan_cancelled(gen):
-                    for a_dict in alert_payloads:
+                    for index, a_dict in enumerate(alert_payloads):
                         payload = {
                             "type": "LIVE_THREAT",
                             "origin": a_dict.get("telemetry_origin", "HOST_TELEMETRY"),
                             "alert": a_dict,
                             "stats": stats_payload,
-                            "new_incidents": incident_payloads
+                            # Incidents belong to the whole scan: announce them once
+                            "new_incidents": incident_payloads if index == 0 else []
                         }
                         await stream_manager.broadcast(payload)
                         logger.info(f"Broadcasted REAL host security alert: {a_dict.get('description')}")

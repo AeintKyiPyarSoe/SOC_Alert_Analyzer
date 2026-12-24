@@ -15,7 +15,7 @@ const SOC_STATE = {
         search: ''
     },
     sort: 'priority',       // 'priority', 'newest'
-    sessionReviewed: new Set(),
+    stats: null,            // Totals for all stored alerts (the queue holds only a part of them)
     checklistProgress: {},  // alertId -> Array of checked step indices
     monitoringState: 'CHECKING', // 'CHECKING', 'ACTIVE', 'PAUSING', 'PAUSED', 'RESUMING', 'UNKNOWN', 'ERROR'
     isHostMonitoringActive: null,
@@ -39,10 +39,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
 function initSessionStorage() {
     try {
-        const stored = sessionStorage.getItem('soc_reviewed_alerts');
-        if (stored) {
-            SOC_STATE.sessionReviewed = new Set(JSON.parse(stored));
-        }
         const checks = sessionStorage.getItem('soc_checklist_progress');
         if (checks) {
             SOC_STATE.checklistProgress = JSON.parse(checks);
@@ -54,7 +50,6 @@ function initSessionStorage() {
 
 function saveSessionStorage() {
     try {
-        sessionStorage.setItem('soc_reviewed_alerts', JSON.stringify(Array.from(SOC_STATE.sessionReviewed)));
         sessionStorage.setItem('soc_checklist_progress', JSON.stringify(SOC_STATE.checklistProgress));
     } catch (e) {
         console.warn('SessionStorage save failed:', e);
@@ -69,17 +64,23 @@ function loadInitialRealHostAlerts() {
             const raw = JSON.parse(scriptEl.textContent);
             if (Array.isArray(raw) && raw.length > 0) {
                 SOC_STATE.alerts = raw;
-                // Mark alerts that are already resolved in database
-                SOC_STATE.alerts.forEach((a) => {
-                    if (a.status === 'RESOLVED') {
-                        SOC_STATE.sessionReviewed.add(a.id);
-                    }
-                });
             }
         } catch (err) {
             console.warn('Error parsing initial real alerts:', err);
         }
     }
+
+    const statsEl = document.getElementById('initial-stats');
+    if (statsEl) {
+        try {
+            SOC_STATE.stats = JSON.parse(statsEl.textContent);
+        } catch (err) {
+            console.warn('Error parsing initial statistics:', err);
+        }
+    }
+
+    // Only the workbench shows the queue; other pages do not need the data
+    if (!document.getElementById('queue-list')) return;
 
     // 2. If no alerts recorded yet on host, attempt immediate audit or fetch
     if (SOC_STATE.alerts.length === 0) {
@@ -125,23 +126,29 @@ async function apiFetch(url, options = {}) {
     }
 }
 
-async function fetchAlertsFromApi() {
+async function fetchStats() {
     try {
-        const resp = await apiFetch('/api/v1/alerts?limit=100');
+        const resp = await fetch('/api/v1/dashboard/stats', { credentials: 'same-origin' });
+        if (resp.ok) SOC_STATE.stats = await resp.json();
+    } catch (e) {
+        console.debug('Statistics refresh skipped:', e);
+    }
+}
+
+async function fetchAlertsFromApi() {
+    if (!document.getElementById('queue-list')) return;
+    try {
+        const [resp] = await Promise.all([apiFetch('/api/v1/alerts?limit=100'), fetchStats()]);
         if (resp.ok) {
             const data = await resp.json();
             if (Array.isArray(data)) {
-                if (data.length > 0) {
-                    SOC_STATE.alerts = data.map((a) => formatAlertForClient(a));
-                    sortAlerts();
-                    if (!SOC_STATE.alerts.some((a) => a.id === SOC_STATE.selectedAlertId)) {
-                        SOC_STATE.selectedAlertId = SOC_STATE.alerts[0].id;
-                    }
-                } else {
-                    SOC_STATE.alerts = [];
-                    SOC_STATE.selectedAlertId = null;
+                SOC_STATE.alerts = data.map((a) => formatAlertForClient(a));
+                sortAlerts();
+                if (!SOC_STATE.alerts.some((a) => a.id === SOC_STATE.selectedAlertId)) {
+                    SOC_STATE.selectedAlertId = SOC_STATE.alerts.length ? SOC_STATE.alerts[0].id : null;
                 }
                 renderAll();
+                loadAlertGuidance(SOC_STATE.selectedAlertId);
             }
         }
     } catch (e) {
@@ -149,11 +156,30 @@ async function fetchAlertsFromApi() {
     }
 }
 
+let liveRefreshTimer = null;
+
+/* Several stream messages in quick succession cause a single refresh */
+function scheduleLiveRefresh(callback) {
+    clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = setTimeout(callback, 400);
+}
+
+function isReviewed(alert) {
+    return alert.status === 'RESOLVED' || alert.status === 'FALSE_POSITIVE';
+}
+
+const STATUS_LABELS = {
+    OPEN: 'Needs review',
+    INVESTIGATING: 'Investigating',
+    RESOLVED: '✓ Resolved',
+    FALSE_POSITIVE: '✓ False positive'
+};
+
 function formatAlertForClient(rawAlert) {
-    const isReviewed = rawAlert.status === 'RESOLVED';
-    if (isReviewed) {
-        SOC_STATE.sessionReviewed.add(String(rawAlert.id));
-    }
+    const isLocalHost = ['HOST_TELEMETRY', 'SECURITY_DRILL'].includes(rawAlert.telemetry_origin);
+    const hostNameEl = document.getElementById('host-val-name');
+    const hostName = hostNameEl ? hostNameEl.textContent.trim() : 'This computer';
+    const score = Number.isFinite(rawAlert.risk_score) ? rawAlert.risk_score : 0;
 
     return {
         id: String(rawAlert.id),
@@ -162,65 +188,32 @@ function formatAlertForClient(rawAlert) {
         event_type: rawAlert.event_type || 'system_event',
         rule_id: String(rawAlert.id).substring(0, 8),
         rule_level: null,
-        attempt_count: 1,
+        occurrence_count: rawAlert.occurrence_count || 1,
+        first_seen: rawAlert.first_seen || rawAlert.timestamp || null,
+        last_seen: rawAlert.last_seen || rawAlert.timestamp || null,
+        telemetry_origin: rawAlert.telemetry_origin || null,
         severity: rawAlert.severity || 'MEDIUM',
-        risk_score: rawAlert.risk_score || 35,
+        risk_score: score,
         source_ip: rawAlert.source_ip || null,
         source_port: rawAlert.source_port || null,
         destination_ip: rawAlert.destination_ip || null,
         destination_port: rawAlert.destination_port || null,
-        device: rawAlert.username || 'Protected Machine',
+        device: isLocalHost ? hostName : (rawAlert.destination_ip || 'Not recorded'),
         username: rawAlert.username || null,
         timestamp: rawAlert.timestamp || new Date().toISOString(),
         status: rawAlert.status || 'OPEN',
-        what_happened: (() => {
-            let desc = (rawAlert.description || '').trim();
-            if (!desc || desc.toLowerCase().includes('security event detected') || desc.toLowerCase() === 'security anomaly') {
-                const cleanType = (rawAlert.event_type || 'host security anomaly').replace(/_/g, ' ');
-                const ctx = [];
-                if (rawAlert.username) ctx.push(`user '${rawAlert.username}'`);
-                if (rawAlert.source_ip && rawAlert.destination_ip) ctx.push(`from ${rawAlert.source_ip} to ${rawAlert.destination_ip}`);
-                else if (rawAlert.source_ip) ctx.push(`source IP ${rawAlert.source_ip}`);
-                if (rawAlert.destination_port) ctx.push(`port ${rawAlert.destination_port}`);
-                return `Anomalous ${cleanType} activity detected${ctx.length ? ' involving ' + ctx.join(', ') : ''} on this host.`;
-            }
-            return desc;
-        })(),
-        why_suspicious: (() => {
-            const ev = (rawAlert.event_type || '').toLowerCase();
-            const d = (rawAlert.description || '').toLowerCase();
-            if (ev.includes('logon') || ev.includes('auth') || d.includes('logon')) {
-                return 'Repeated authentication failures indicate automated brute-force password guessing or account takeover attempts.';
-            }
-            if (ev.includes('shell') || d.includes('shell')) {
-                return 'Interactive command interpreters spawned by web processes indicate active web shell deployment.';
-            }
-            if (ev.includes('shadow') || ev.includes('ransom') || d.includes('shadow')) {
-                return 'Volume shadow copy purge commands are high-confidence indicators of ransomware inhibiting recovery before encryption.';
-            }
-            if (ev.includes('lolbin') || ev.includes('powershell') || d.includes('powershell')) {
-                return 'Native system tools executed with hidden window or encoded parameters indicate defense evasion.';
-            }
-            if (ev.includes('port') || ev.includes('scan') || d.includes('scan')) {
-                return 'Rapid network port sweeps signify adversary reconnaissance probing for unpatched listening services.';
-            }
-            if (ev.includes('masquerad') || d.includes('masquerad')) {
-                return 'System executables executing outside Windows System32 are masquerading as legitimate binaries to hide malware.';
-            }
-            return 'Observed by real-time host defensive behavioral sensors.';
-        })(),
-        score_explanation: `Risk Score ${rawAlert.risk_score || 35}/100 based on host telemetry heuristics`,
+        // Replaced by the full playbook as soon as the alert is selected
+        what_happened: rawAlert.description || 'Loading details...',
+        why_suspicious: '',
+        guidance_loaded: false,
+        score_explanation: rawAlert.score_explanation || `Score ${score}/100`,
         mitre: rawAlert.mitre_technique ? {
             technique: rawAlert.mitre_technique,
-            name: 'Adversary Technique',
-            tactic: 'Observed Tactic',
+            name: 'Loading technique name...',
+            tactic: '',
             url: `https://attack.mitre.org/techniques/${rawAlert.mitre_technique}/`
         } : null,
-        actions: [
-            'Inspect process name, PID, and executable file location',
-            'Verify whether network connection was authorized by user',
-            'Review local firewall and user authentication events'
-        ],
+        actions: [],
         raw_log: rawAlert.raw_log || rawAlert
     };
 }
@@ -231,10 +224,10 @@ function sortAlerts() {
             if (b.risk_score !== a.risk_score) {
                 return b.risk_score - a.risk_score;
             }
-            return new Date(b.timestamp) - new Date(a.timestamp);
+            return parseUtc(b.timestamp) - parseUtc(a.timestamp);
         });
     } else if (SOC_STATE.sort === 'newest') {
-        SOC_STATE.alerts.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+        SOC_STATE.alerts.sort((a, b) => parseUtc(b.timestamp) - parseUtc(a.timestamp));
     }
 }
 
@@ -242,8 +235,26 @@ function sortAlerts() {
 // 2. Real-Time Host Telemetry Stream & WebSocket
 // --------------------------------------------------------------------------
 let threatSocket = null;
+let threatSocketAttempt = 0;
+let threatReconnectTimer = null;
+let threatPingTimer = null;
+
+function closeThreatStream() {
+    clearTimeout(threatReconnectTimer);
+    clearInterval(threatPingTimer);
+    if (threatSocket) {
+        // Detach first: closing on purpose must not start a reconnect
+        threatSocket.onopen = threatSocket.onmessage = threatSocket.onclose = threatSocket.onerror = null;
+        try { threatSocket.close(); } catch (e) { /* already closed */ }
+        threatSocket = null;
+    }
+}
 
 async function initThreatStream() {
+    // One connection per page: replaces the previous socket, its ping timer and pending reconnects
+    const attempt = ++threatSocketAttempt;
+    closeThreatStream();
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     let query = '';
 
@@ -263,9 +274,10 @@ async function initThreatStream() {
         // Fall back to automatic cookie-based WebSocket handshake
     }
 
-    const wsUrl = `${protocol}//${window.location.host}/ws/threats${query}`;
+    // A newer call started while the ticket was requested
+    if (attempt !== threatSocketAttempt) return;
 
-    const liveText = document.getElementById('live-sensor-text');
+    const wsUrl = `${protocol}//${window.location.host}/ws/threats${query}`;
 
     try {
         threatSocket = new WebSocket(wsUrl);
@@ -281,6 +293,8 @@ async function initThreatStream() {
                 const data = JSON.parse(event.data);
                 if (data.type === 'LIVE_THREAT' || data.type === 'REAL_THREAT') {
                     handleStreamThreat(data);
+                } else if (data.type === 'IMPORT_SUMMARY') {
+                    scheduleLiveRefresh(fetchAlertsFromApi);
                 } else if (data.type === 'HEARTBEAT' && data.host_info) {
                     const procCount = document.getElementById('host-process-count');
                     if (procCount && data.host_info.process_count) {
@@ -305,13 +319,14 @@ async function initThreatStream() {
                 return;
             }
             if (pill) pill.title = 'Telemetry Stream: Reconnecting...';
-            setTimeout(initThreatStream, 4000);
+            clearInterval(threatPingTimer);
+            threatReconnectTimer = setTimeout(initThreatStream, 4000);
         };
 
         threatSocket.onerror = () => {};
 
         // Keepalive ping every 25 seconds
-        setInterval(() => {
+        threatPingTimer = setInterval(() => {
             if (threatSocket && threatSocket.readyState === WebSocket.OPEN) {
                 threatSocket.send('ping');
             }
@@ -333,13 +348,24 @@ function handleStreamThreat(payload) {
     SOC_STATE.alerts.unshift(formatted);
     sortAlerts();
 
-    // Auto-select if first alert or critical
-    if (!SOC_STATE.selectedAlertId || formatted.severity === 'CRITICAL') {
+    // Never replace the alert that is being read
+    if (!SOC_STATE.selectedAlertId) {
         SOC_STATE.selectedAlertId = formatted.id;
+        loadAlertGuidance(formatted.id);
     }
 
-    renderAll();
-    showToast(`🚨 Host Sensor: ${formatted.title.substring(0, 45)}...`);
+    renderSeverityCards();
+    renderStatusPillCounts();
+    renderQueueList();
+    if (SOC_STATE.selectedAlertId === formatted.id) renderSelectedAlertDetails();
+    scheduleLiveRefresh(async () => {
+        await fetchStats();
+        renderSeverityCards();
+        renderStatusPillCounts();
+        renderQueueList();
+    });
+    const source = formatted.telemetry_origin === 'SIMULATED_DEMO' ? 'Simulation' : 'Host Sensor';
+    showToast(`🚨 ${source}: ${formatted.title.substring(0, 45)}...`);
 }
 
 // --------------------------------------------------------------------------
@@ -396,6 +422,16 @@ function initEventHandlers() {
         });
     });
 
+    // Severity cards are focusable, so they must also react to the keyboard
+    document.querySelectorAll('.severity-card').forEach((card) => {
+        card.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                card.click();
+            }
+        });
+    });
+
     // 6. Modal backdrop click-to-close
     document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
         backdrop.addEventListener('click', (e) => {
@@ -426,11 +462,10 @@ function getMatchingAlerts() {
         }
 
         // 2. Status filter
-        const isReviewed = SOC_STATE.sessionReviewed.has(alert.id);
-        if (SOC_STATE.filters.status === 'needs_review' && isReviewed) {
+        if (SOC_STATE.filters.status === 'needs_review' && isReviewed(alert)) {
             return false;
         }
-        if (SOC_STATE.filters.status === 'reviewed' && !isReviewed) {
+        if (SOC_STATE.filters.status === 'reviewed' && !isReviewed(alert)) {
             return false;
         }
 
@@ -453,10 +488,12 @@ function getMatchingAlerts() {
             const deviceMatch = (alert.device || '').toLowerCase().includes(q);
             const sourceMatch = (alert.source_type || '').toLowerCase().includes(q);
             const ruleMatch = (alert.rule_id || '').toLowerCase().includes(q);
+            const typeMatch = (alert.event_type || '').toLowerCase().includes(q);
+            const userMatch = (alert.username || '').toLowerCase().includes(q);
             const mitreTech = alert.mitre && alert.mitre.technique.toLowerCase().includes(q);
             const mitreName = alert.mitre && alert.mitre.name.toLowerCase().includes(q);
 
-            if (!titleMatch && !descMatch && !srcIpMatch && !dstIpMatch && !deviceMatch && !sourceMatch && !ruleMatch && !mitreTech && !mitreName) {
+            if (!titleMatch && !descMatch && !srcIpMatch && !dstIpMatch && !deviceMatch && !sourceMatch && !ruleMatch && !typeMatch && !userMatch && !mitreTech && !mitreName) {
                 return false;
             }
         }
@@ -511,10 +548,51 @@ function renderAll() {
     renderSelectedAlertDetails();
 }
 
+let filterFetchTimer = null;
+let filterFetchId = 0;
+
+/*
+ * The queue starts with the 100 most recent alerts. If more are stored, ask the server for
+ * matches of the active filter, so that filtering does not miss older alerts.
+ */
+function loadOlderMatches() {
+    clearTimeout(filterFetchTimer);
+    const f = SOC_STATE.filters;
+    const stored = SOC_STATE.stats ? SOC_STATE.stats.total_alerts : 0;
+    if (stored <= SOC_STATE.alerts.length || !(f.severity || f.search || f.source !== 'all' || f.status !== 'all')) return;
+
+    filterFetchTimer = setTimeout(async () => {
+        const id = ++filterFetchId;
+        const params = new URLSearchParams({ limit: '100', sort: SOC_STATE.sort });
+        if (f.severity) params.set('severity', f.severity);
+        if (f.search) params.set('search', f.search);
+        if (f.source !== 'all') params.set('source_type', f.source);
+        if (f.status === 'needs_review') params.set('status', 'OPEN,INVESTIGATING');
+        if (f.status === 'reviewed') params.set('status', 'RESOLVED,FALSE_POSITIVE');
+        try {
+            const resp = await apiFetch(`/api/v1/alerts?${params}`);
+            if (!resp.ok || id !== filterFetchId) return;
+            const known = new Set(SOC_STATE.alerts.map((a) => a.id));
+            const added = (await resp.json()).filter((a) => !known.has(String(a.id)));
+            if (added.length) {
+                SOC_STATE.alerts.push(...added.map(formatAlertForClient));
+                sortAlerts();
+                renderFilteredQueue();
+            }
+        } catch (e) {
+            console.debug('Filtered alert lookup skipped:', e);
+        }
+    }, 300);
+}
+
 function updateFilteredQueue() {
+    renderFilteredQueue();
+    loadOlderMatches();
+}
+
+function renderFilteredQueue() {
     renderSeverityCards();
     renderStatusPillCounts();
-    renderQueueList();
 
     const matching = getMatchingAlerts();
     if (matching.length > 0) {
@@ -522,27 +600,24 @@ function updateFilteredQueue() {
         if (!stillMatches) {
             SOC_STATE.selectedAlertId = matching[0].id;
             SOC_STATE.activeTab = 'overview';
+            loadAlertGuidance(SOC_STATE.selectedAlertId);
         }
     } else {
         SOC_STATE.selectedAlertId = null;
     }
 
+    renderQueueList();
     renderSelectedAlertDetails();
 }
 
 /* 6.1 Severity Overview Cards */
 function renderSeverityCards() {
-    const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
-    const total = SOC_STATE.alerts.length || 1;
-
-    SOC_STATE.alerts.forEach((alert) => {
-        if (counts[alert.severity] !== undefined) {
-            counts[alert.severity]++;
-        }
-    });
+    if (!document.getElementById('count-critical')) return;
+    const stats = SOC_STATE.stats || {};
+    const total = stats.total_alerts || 1;
 
     ['critical', 'high', 'medium', 'low'].forEach((sev) => {
-        const count = counts[sev.toUpperCase()];
+        const count = stats[`${sev}_count`] || 0;
         const countEl = document.getElementById(`count-${sev}`);
         const barEl = document.getElementById(`share-bar-${sev}`);
         const cardEl = document.getElementById(`card-${sev}`);
@@ -562,14 +637,10 @@ function renderSeverityCards() {
 
 /* Status Pill Counts */
 function renderStatusPillCounts() {
-    const total = SOC_STATE.alerts.length;
-    let reviewedCount = 0;
-    SOC_STATE.alerts.forEach((a) => {
-        if (SOC_STATE.sessionReviewed.has(a.id)) {
-            reviewedCount++;
-        }
-    });
-    const needsReviewCount = Math.max(0, total - reviewedCount);
+    const stats = SOC_STATE.stats || {};
+    const total = stats.total_alerts || 0;
+    const needsReviewCount = (stats.open_count || 0) + (stats.investigating_count || 0);
+    const reviewedCount = (stats.resolved_count || 0) + (stats.false_positive_count || 0);
 
     const countAllEl = document.getElementById('status-count-all');
     const countNeedsEl = document.getElementById('status-count-needs');
@@ -587,10 +658,22 @@ function renderQueueList() {
     if (!container) return;
 
     const matching = getMatchingAlerts();
-    const total = SOC_STATE.alerts.length;
+    const total = Math.max(SOC_STATE.stats ? SOC_STATE.stats.total_alerts : 0, SOC_STATE.alerts.length);
 
     if (countDisplay) {
-        countDisplay.innerHTML = `Showing <strong>${matching.length}</strong> of <strong>${total}</strong> alerts`;
+        const more = total > SOC_STATE.alerts.length ? ' · <a href="/alerts">browse all</a>' : '';
+        countDisplay.innerHTML = `Showing <strong>${matching.length}</strong> of <strong>${total}</strong> alerts${more}`;
+    }
+
+    if (total === 0) {
+        container.innerHTML = `
+            <div class="queue-empty-state">
+                <h4>No alerts recorded yet</h4>
+                <p style="font-size: 0.8rem; color: var(--text-faint);">Scan this computer, import a log file, or load sample data. Sign in first to use these actions.</p>
+                <a class="btn btn-outline btn-sm" href="/upload">Import logs</a>
+            </div>
+        `;
+        return;
     }
 
     if (matching.length === 0) {
@@ -611,7 +694,7 @@ function renderQueueList() {
     container.innerHTML = '';
     matching.forEach((alert) => {
         const isSelected = alert.id === SOC_STATE.selectedAlertId;
-        const isReviewed = SOC_STATE.sessionReviewed.has(alert.id);
+        const reviewed = isReviewed(alert);
         const sevLower = (alert.severity || 'medium').toLowerCase();
 
         const row = document.createElement('div');
@@ -628,7 +711,9 @@ function renderQueueList() {
                 <div class="alert-row-badges">
                     <span class="badge-sev badge-sev-${sevLower}">${alert.severity}</span>
                     <span class="score-badge">${alert.risk_score}</span>
-                    ${isReviewed ? `<span class="reviewed-check-indicator">✓ Reviewed</span>` : ''}
+                    ${alert.occurrence_count > 1 ? `<span class="alert-row-source-tag" title="Identical events counted on this alert">×${alert.occurrence_count}</span>` : ''}
+                    ${reviewed ? `<span class="reviewed-check-indicator">${STATUS_LABELS[alert.status]}</span>` : ''}
+                    ${alert.status === 'INVESTIGATING' ? `<span class="alert-row-source-tag">Investigating</span>` : ''}
                 </div>
                 <span class="alert-row-time">${timeStr}</span>
             </div>
@@ -663,13 +748,20 @@ async function selectAlert(alertId) {
         }
     }
 
-    // Retrieve detailed backend triage playbook and MITRE guidance
+    await loadAlertGuidance(alertId);
+}
+
+/* Retrieves the triage playbook and MITRE details of an alert once */
+async function loadAlertGuidance(alertId) {
+    const cached = SOC_STATE.alerts.find((a) => a.id === alertId);
+    if (!cached || cached.guidance_loaded !== false) return;
     try {
-        const resp = await apiFetch(`/api/v1/alerts/${alertId}`);
+        const resp = await apiFetch(`/api/v1/alerts/${encodeURIComponent(alertId)}`);
         if (resp && resp.ok) {
             const detailData = await resp.json();
             const alertObj = SOC_STATE.alerts.find((a) => a.id === alertId);
             if (alertObj && detailData.guidance) {
+                alertObj.guidance_loaded = true;
                 if (detailData.guidance.what_happened) {
                     alertObj.what_happened = detailData.guidance.what_happened;
                 }
@@ -714,7 +806,6 @@ function renderSelectedAlertDetails() {
         return;
     }
 
-    const isReviewed = SOC_STATE.sessionReviewed.has(alert.id);
     const sevLower = (alert.severity || 'medium').toLowerCase();
     const timeStr = formatUtcTimestamp(alert.timestamp);
 
@@ -724,14 +815,9 @@ function renderSelectedAlertDetails() {
                 <div class="detail-header-badges">
                     <span class="badge-sev badge-sev-${sevLower}">${alert.severity}</span>
                     <span class="rule-id-tag">ID ${escapeHtml(alert.rule_id || 'N/A')}</span>
-                    ${isReviewed 
-                        ? `<span class="status-indicator status-resolved">✓ Reviewed</span>` 
-                        : `<span class="status-indicator status-open">Needs review</span>`
-                    }
+                    <span class="status-indicator status-${escapeHtml((alert.status || 'OPEN').toLowerCase())}">${STATUS_LABELS[alert.status] || escapeHtml(alert.status)}</span>
                 </div>
-                <button class="btn-review-toggle ${isReviewed ? 'btn-review-reopen' : 'btn-review-mark'}" onclick="toggleAlertReviewStatus('${alert.id}')">
-                    ${isReviewed ? '↩ Reopen alert' : '✓ Mark as reviewed'}
-                </button>
+                ${renderStatusActions(alert)}
             </div>
 
             <h2 class="detail-title">${escapeHtml(alert.title)}</h2>
@@ -749,6 +835,11 @@ function renderSelectedAlertDetails() {
                     <span>Host:</span>
                     <span class="mono-val">${escapeHtml(alert.device || 'Host')}</span>
                 </div>
+                ${alert.occurrence_count > 1 ? `
+                <div class="detail-meta-item">
+                    <span>Occurrences:</span>
+                    <span class="mono-val">${alert.occurrence_count}</span>
+                </div>` : ''}
             </div>
         </div>
 
@@ -807,7 +898,7 @@ function renderSelectedAlertDetails() {
                     <div class="endpoints-grid">
                         <div class="endpoint-box">
                             <span class="endpoint-label">Source</span>
-                            <span class="endpoint-val">${escapeHtml(alert.source_ip ? `${alert.source_ip}${alert.source_port ? ':' + alert.source_port : ''}` : 'Local Machine')}</span>
+                            <span class="endpoint-val">${escapeHtml(alert.source_ip ? `${alert.source_ip}${alert.source_port ? ':' + alert.source_port : ''}` : 'Not recorded')}</span>
                             ${alert.username ? `<span style="font-size: 0.72rem; color: var(--text-faint);">Account: ${escapeHtml(alert.username)}</span>` : ''}
                         </div>
                         <div class="endpoint-box">
@@ -839,8 +930,11 @@ function renderSelectedAlertDetails() {
                             <tr><td>Alert ID</td><td>${escapeHtml(alert.rule_id || alert.id || 'N/A')}</td></tr>
                             <tr><td>Assigned Severity</td><td>${escapeHtml(alert.severity)}</td></tr>
                             <tr><td>Host / Device</td><td>${escapeHtml(alert.device || 'Host')}</td></tr>
-                            <tr><td>Account Involved</td><td>${escapeHtml(alert.username || 'System')}</td></tr>
+                            <tr><td>Account Involved</td><td>${escapeHtml(alert.username || 'Not recorded')}</td></tr>
                             <tr><td>Timestamp (UTC)</td><td>${timeStr}</td></tr>
+                            <tr><td>Occurrences</td><td>${alert.occurrence_count || 1}</td></tr>
+                            <tr><td>First Seen</td><td>${formatUtcTimestamp(alert.first_seen || alert.timestamp)}</td></tr>
+                            <tr><td>Last Seen</td><td>${formatUtcTimestamp(alert.last_seen || alert.timestamp)}</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -884,6 +978,23 @@ function renderSelectedAlertDetails() {
 
     // Attach checklist listeners
     attachChecklistListeners(alert.id);
+}
+
+function renderStatusActions(alert) {
+    const button = (status, label, primary) => `
+        <button class="btn-review-toggle ${primary ? 'btn-review-mark' : 'btn-review-reopen'}" data-set-status="${status}"
+                onclick="setAlertStatus('${escapeHtml(alert.id)}', '${status}')">${label}</button>`;
+    let buttons;
+    if (isReviewed(alert)) {
+        buttons = button('OPEN', '↩ Reopen alert', false);
+    } else {
+        buttons = (alert.status === 'INVESTIGATING'
+            ? button('OPEN', 'Stop investigating', false)
+            : button('INVESTIGATING', 'Start investigation', false))
+            + button('FALSE_POSITIVE', 'False positive', false)
+            + button('RESOLVED', '✓ Mark resolved', true);
+    }
+    return `<div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">${buttons}</div>`;
 }
 
 function renderMitrePanel(mitre) {
@@ -995,31 +1106,47 @@ function switchDetailTab(tabName) {
     });
 }
 
-async function toggleAlertReviewStatus(alertId) {
-    const isCurrentlyReviewed = SOC_STATE.sessionReviewed.has(alertId);
-    const newStatus = isCurrentlyReviewed ? 'OPEN' : 'RESOLVED';
-
-    if (isCurrentlyReviewed) {
-        SOC_STATE.sessionReviewed.delete(alertId);
-        showToast('Alert reopened');
-    } else {
-        SOC_STATE.sessionReviewed.add(alertId);
-        showToast('Alert marked as reviewed');
-    }
-    saveSessionStorage();
-
-    // Persist status change to local SQLite backend
+/* Changes the investigation status. The page is updated only after the server accepted the change. */
+async function updateStatusOnServer(kind, id, status) {
     try {
-        await fetch(`/api/v1/alerts/${alertId}/status`, {
+        const resp = await fetch(`/api/v1/${kind}/${encodeURIComponent(id)}/status`, {
             method: 'PATCH',
+            credentials: 'same-origin',
             headers: getApiHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ status: newStatus })
+            body: JSON.stringify({ status })
         });
+        if (resp.ok) return true;
+        if (resp.status === 401) {
+            showToast('Sign in as an analyst to change the status.');
+            openAuthModal();
+        } else if (resp.status === 403) {
+            showToast('Your current role does not have permission to change the status.');
+        } else {
+            showToast('⚠️ The status was not changed. Please try again.');
+        }
     } catch (e) {
-        console.warn('Could not persist status change to server:', e);
+        showToast('⚠️ The status was not changed: the server could not be reached.');
     }
+    return false;
+}
 
+async function setAlertStatus(alertId, status) {
+    if (!await updateStatusOnServer('alerts', alertId, status)) return;
+    const alert = SOC_STATE.alerts.find((a) => a.id === alertId);
+    if (alert) alert.status = status;
+    await fetchStats();
     renderAll();
+    showToast({
+        OPEN: 'Alert reopened',
+        INVESTIGATING: 'Investigation started',
+        RESOLVED: 'Alert marked as resolved',
+        FALSE_POSITIVE: 'Alert marked as a false positive'
+    }[status]);
+}
+
+/* Used by the investigation pages, which are rendered by the server */
+async function setCaseStatus(kind, id, status) {
+    if (await updateStatusOnServer(kind, id, status)) window.location.reload();
 }
 
 // --------------------------------------------------------------------------
@@ -1034,7 +1161,7 @@ async function runHostAudit() {
         });
         const data = await resp.json();
         if (resp.ok) {
-            showToast(`Audit completed: ${data.findings_count || data.alerts_created || 0} host findings recorded.`);
+            showToast(data.message);
             // Fetch updated alerts
             await fetchAlertsFromApi();
         } else if (resp.status === 401) {
@@ -1046,7 +1173,7 @@ async function runHostAudit() {
             showToast(data.detail || 'Unable to complete host audit.');
         }
     } catch (e) {
-        showToast('Host audit dispatched.');
+        showToast('⚠️ Host audit failed: the server could not be reached.');
     }
 }
 
@@ -1070,7 +1197,7 @@ async function runTestDrill() {
             showToast(data.detail || 'Test drill could not be started.');
         }
     } catch (e) {
-        showToast('Drill request dispatched.');
+        showToast('⚠️ Test drill failed: the server could not be reached.');
     }
 }
 
@@ -1088,7 +1215,6 @@ async function clearAllAlerts() {
         });
         const data = await resp.json();
         if (resp.ok) {
-            SOC_STATE.sessionReviewed.clear();
             SOC_STATE.checklistProgress = {};
             saveSessionStorage();
             showToast(data.message || 'Alert history cleared and re-scanned.');
@@ -1102,7 +1228,7 @@ async function clearAllAlerts() {
             showToast(data.detail || 'Permission denied.');
         }
     } catch (e) {
-        showToast('Clear request dispatched.');
+        showToast('⚠️ History was not cleared: the server could not be reached.');
     }
 }
 
@@ -1509,7 +1635,7 @@ async function parsePlaygroundData() {
 
         if (resp.ok) {
             closeAllModals();
-            showToast(`Imported ${data.alerts_count} alerts!`);
+            showToast(data.message || `Imported ${data.alerts_count} alerts.`);
             await fetchAlertsFromApi();
         } else if (resp.status === 401) {
             showPlaygroundError('Analyst clearance is required to import security logs. Please sign in with your access key.');
@@ -1552,7 +1678,6 @@ function openAuthModal() {
     const modal = document.getElementById('auth-modal');
     if (modal) {
         modal.classList.add('open');
-        modal.style.display = 'flex';
         const feedback = document.getElementById('auth-feedback-banner');
         if (feedback) feedback.style.display = 'none';
         checkAuthStatus();
@@ -1567,7 +1692,6 @@ function closeAuthModal() {
     const modal = document.getElementById('auth-modal');
     if (modal) {
         modal.classList.remove('open');
-        setTimeout(() => { modal.style.display = 'none'; }, 150);
     }
 }
 
@@ -1709,10 +1833,8 @@ async function submitAuthKey() {
             showToast(`Signed in successfully as ${data.role}.`);
             if (input) input.value = '';
             await checkAuthStatus();
-            if (typeof initThreatStream === 'function') initThreatStream();
-            setTimeout(() => {
-                closeAuthModal();
-            }, 750);
+            // The visible data depends on the role, so load the page again
+            setTimeout(() => window.location.reload(), 750);
         } else {
             const err = await resp.json().catch(() => ({}));
             const msg = err.detail || 'Access key not recognized. Please check your credentials.';
@@ -1739,30 +1861,31 @@ async function submitAuthKey() {
 }
 
 async function clearAuthKey() {
-    const headers = getApiHeaders();
     try {
-        await fetch('/api/v1/auth/logout', {
+        const resp = await fetch('/api/v1/auth/logout', {
             method: 'POST',
             credentials: 'same-origin',
-            headers: headers
+            headers: getApiHeaders()
         });
-    } catch (e) {}
+        if (!resp.ok) throw new Error(resp.statusText);
+    } catch (e) {
+        showToast('⚠️ You are still signed in: the server did not confirm the sign-out.');
+        return;
+    }
     SOC_STATE.csrfToken = null;
-    showToast('Signed out of session.');
-    await checkAuthStatus();
-    closeAuthModal();
+    window.location.reload();
 }
 
 function closeAllModals() {
     document.querySelectorAll('.modal-backdrop, .modal-dialog-backdrop').forEach((m) => {
+        // Visibility is controlled by the .open class alone. An inline display:none would keep
+        // the dialog hidden when it is opened again.
         m.classList.remove('open');
-        m.style.display = 'none';
     });
 }
 
 function resetDemo() {
     if (!confirm('Reset dashboard view and re-audit host?')) return;
-    SOC_STATE.sessionReviewed.clear();
     SOC_STATE.checklistProgress = {};
     saveSessionStorage();
     clearAllFilters();
@@ -1813,10 +1936,17 @@ function showToast(message) {
     }, 4200);
 }
 
+/* The server stores UTC. Without a zone suffix the browser would read the value as local time. */
+function parseUtc(value) {
+    let text = String(value || '').trim().replace(' ', 'T');
+    if (/T\d{2}:\d{2}/.test(text) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(text)) text += 'Z';
+    return new Date(text);
+}
+
 function formatUtcTimestamp(isoStr) {
     if (!isoStr) return 'N/A';
     try {
-        const d = new Date(isoStr);
+        const d = parseUtc(isoStr);
         if (isNaN(d.getTime())) return isoStr;
         return d.toISOString().replace('T', ' ').substring(0, 19) + ' UTC';
     } catch (e) {

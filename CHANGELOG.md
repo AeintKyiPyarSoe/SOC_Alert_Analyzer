@@ -7,36 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.17] - 2026-12-25
+
+Accuracy release: the program was audited against its own documentation.
+
+### Fixed
+- **Log import**
+  - A JSON file with records of several tools was read by one parser and lost the others. Every record now goes to its own parser.
+  - `.jsonl`/`.ndjson` files, UTF-16 files and files with a byte order mark were rejected.
+  - One Wazuh record with an empty `rule`, `agent` or `data` section rejected the whole file.
+  - Broken JSON could be read as CSV and stored as nonsense alerts. It is now rejected.
+  - Allowed firewall traffic (`UFW ALLOW`, `ALLOW` in `pfirewall.log`) was reported as blocked attacks.
+  - SQL injection written with `+`, comments or double encoding was missed, while ordinary addresses such as `/my--page` were reported.
+  - Event IDs of any Windows provider were treated as Sysmon events; failed logons named the computer instead of the attacked account.
+  - OpenSSH 9.8 (`sshd-session`) and rsyslog `message repeated N times` lines were ignored.
+- **Incidents and scores**
+  - 30 identical failed logins stayed at the risk of a single alert, because deduplicated events were counted once.
+  - One mistyped password before a login was called a compromise. It now takes at least 3 failures (`BRUTE_FORCE_MIN_FAILURES`).
+  - Demo and drill alerts could join incidents of genuine telemetry.
+  - Deleting an alert left its incident with old totals; loading a sample dataset twice duplicated it.
+  - Page, API and live stream reported different totals.
+- **Host sensor**
+  - Firewall state and rules were read from translated `netsh` text and failed on non-English Windows. They now come from the registry.
+  - A port opened by a firewall rule was reported as protected.
+  - Only the System event log was read, although the documentation also promised failed logons. The Security and Defender logs are now read as well, and the scan result says when Windows denies access to the Security log.
+  - Findings of a cancelled scan were never reported again.
+- **Interface**
+  - The live stream was refused when the program ran on a port outside 8000-8099, for example `--port 9000`.
+  - "Mark reviewed" existed only in the browser tab. Status changes are now saved on the server and shown only after they succeeded.
+  - Event times were shown in local time but labelled UTC. Counts covered only the loaded alerts.
+  - Dialogs could not be opened a second time, and signing in or out did not refresh the data.
+  - Reconnecting could leave several stream connections open. Pages were wider than a phone screen.
+  - `/docs` was blank because the content security policy blocked its scripts.
+- **Security**
+  - Guests could receive security drill and imported alerts through the live stream, and see incidents without alerts.
+  - WebSocket tickets and API key headers outside of URLs were not redacted from logs.
+- **Setup**
+  - `.env` was documented but never read.
+  - `alembic upgrade head` failed on an empty database and on one created by the program.
+  - `--host ::1` produced an invalid browser address.
+
+### Added
+- Stored score breakdown for every alert (`risk_factors`, `score_explanation`).
+- Status buttons (start investigation, false positive, resolved, reopen) for alerts and incidents, pagination, and server-side search beyond the loaded alerts.
+- IIS W3C, pfSense/OPNsense filterlog, evtx_dump and Winlogbeat formats.
+- Playbooks for compromised accounts and for deleted recovery points.
+- `/api/v1/alerts` accepts several statuses and `sort=newest|priority`.
+
+### Changed
+- Importing 5,000 distinct events takes about 4 seconds instead of 12.
+- The database gets one new column, `alerts.risk_factors`, automatically at startup.
+
+---
+
 ## [1.2.16] - 2026-10-25
 
 ### Fixed & Enhanced
 - **Deterministic Lifecycle Lock Ownership & Concurrency Safety**:
-  - Replaced private attribute access (syncio.Lock._loop) in pp/security/stream.py with explicit owner event loop tracking (self._owner_lifecycle_lock_loop) guarded by 	hreading.Lock().
+  - Replaced private attribute access (asyncio.Lock._loop) in app/security/stream.py with explicit owner event loop tracking (self._owner_lifecycle_lock_loop) guarded by threading.Lock().
   - Guaranteed exactly one stable lifecycle lock per active event loop, preventing lock recreation during uncontended execution.
   - Added thread-safe cross-thread coroutine dispatching and synchronous wrappers (start_simulation_sync, stop_simulation_sync, shutdown_sync).
   - Added deterministic concurrency regression tests verifying lock reuse, mutual exclusion, and shutdown resilience.
 - **Strict Cancellation Timeout & Worker Quiescence Tracking**:
   - Implemented typed TaskCancellationResult enum (TERMINATED, TIMED_OUT, ALREADY_COMPLETED, FAILED) in ThreatStreamManager._cancel_and_await_task().
-  - Refactored HostSecuritySensor with atomic worker counters (uto_scan_in_progress, manual_scan_in_progress) to prevent prematurely reporting PAUSED while audits remain in-flight.
+  - Refactored HostSecuritySensor with atomic worker counters (auto_scan_in_progress, manual_scan_in_progress) to prevent prematurely reporting PAUSED while audits remain in-flight.
   - Handled cancellation timeout deadlines by reporting PAUSING_TIMED_OUT rather than masking un-terminated background tasks.
   - Enforced single-transaction atomicity in _ingest_events and incident correlation with rollback on pause.
 - **Packaged Executable Real Log Redaction Verification (Test N)**:
   - Extended binary integration suite (scripts/test_exe_websocket_integration.py) with Test N asserting complete redaction of WebSocket tickets, API keys, credentials, and secrets directly from captured binary stdout/stderr streams.
-  - Added process tree termination (	askkill /F /T /PID on Windows) to prevent pipe deadlock and orphaned child processes during binary integration tests.
+  - Added process tree termination (taskkill /F /T /PID on Windows) to prevent pipe deadlock and orphaned child processes during binary integration tests.
 - **Dependency Locking, Audit Integrity & SBOM Standardization**:
-  - Audited and regenerated 
-equirements.lock, pinning exact versions without unpinned fallbacks or vulnerabilities (pip-audit verified 0 vulnerabilities).
+  - Audited and regenerated requirements.lock, pinning exact versions without unpinned fallbacks or vulnerabilities (pip-audit verified 0 vulnerabilities).
   - Regenerated CycloneDX v1.5 sbom.json and SPDX v2.3 sbom.spdx.json dynamically resolving installed distribution metadata.
-  - Updated GitHub Actions CI workflows (ci.yml, 
-elease-exe.yml) to enforce pip-audit -r requirements.lock.
+  - Updated GitHub Actions CI workflows (ci.yml, release-exe.yml) to enforce pip-audit -r requirements.lock.
 - **Independently Sourced Detection Provenance & Scope Transparency**:
-  - Updated sample_data/independent_telemetry/independent_telemetry_dataset.json and pp/security/endpoint_attack_evaluator.py to record provenance breakdown (curated_sigma, mitre_car, tomic_red_team, held_out_telemetry).
+  - Updated sample_data/independent_telemetry/independent_telemetry_dataset.json and app/security/endpoint_attack_evaluator.py to record provenance breakdown (curated_sigma, mitre_car, atomic_red_team, held_out_telemetry).
   - Added explicit evaluation scope and limitations disclaimer to docs/independent_telemetry_evaluation_report.json.
 - **Timezone-Safe Datetime Comparison**:
-  - Added timezone normalization helper _to_utc() in pp/security/correlator.py preventing offset-naive vs. offset-aware comparison errors in SQLite environments.
+  - Added timezone normalization helper _to_utc() in app/security/correlator.py preventing offset-naive vs. offset-aware comparison errors in SQLite environments.
 - **Standalone Windows Executable (v1.2.16)**:
   - Built standalone Windows executable dist/SOC_Alert_Analyzer.exe (56,709,018 bytes, SHA-256 4ad117695e55744d7181f6adc3364f5d3564473a8d4f154adcff0edede30692e).
-  - Passed 100% of standalone binary tests: Tests A through N in 	est_exe_websocket_integration.py and Tests A through G in 	est_exe_lifecycle_integration.py.
+  - Passed 100% of standalone binary tests: Tests A through N in test_exe_websocket_integration.py and Tests A through G in test_exe_lifecycle_integration.py.
 
 ---
 

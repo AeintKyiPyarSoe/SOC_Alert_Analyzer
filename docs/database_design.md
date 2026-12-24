@@ -14,7 +14,7 @@ This document provides the architectural and physical database design for the **
   - **Network & JSON Types**: Native support for IP addresses (`INET`), variable text, and JSON structures (`JSONB`) accommodates diverse log payloads and raw audit logs.
   - **Time-Series Capabilities**: High-performance B-tree indexing on timestamp columns enables sub-second time-window queries during correlation and dashboard rendering.
 - **ORM / Abstraction**: **SQLAlchemy 2.0 (Python)** with **Pydantic v2** validation.
-- **Migration Framework**: **Alembic** for version-controlled schema evolution.
+- **Migration Framework**: **Alembic** for version-controlled schema evolution. `alembic upgrade head` works on an empty database and on one created by the application, which also applies the same changes itself at startup.
 
 ---
 
@@ -46,6 +46,7 @@ erDiagram
         varchar mitre_technique "e.g. T1110"
         varchar status "OPEN, INVESTIGATING, RESOLVED, FALSE_POSITIVE"
         text raw_log "Preserved original log string"
+        json risk_factors "Breakdown of the risk score"
         integer occurrence_count "Total observed occurrences"
         timestamptz first_seen "Earliest detection boundary"
         timestamptz last_seen "Latest detection boundary"
@@ -115,6 +116,7 @@ Stores canonical, normalized security events.
 | `username` | `VARCHAR(128)` | Yes | `NULL` | — | Target or executing account name. |
 | `severity` | `VARCHAR(16)` | No | `'MEDIUM'` | `IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')` | Qualitative risk tier. |
 | `risk_score` | `INTEGER` | No | `0` | `CHECK (risk_score BETWEEN 0 AND 100)` | Quantitative threat score. |
+| `risk_factors` | `JSON` | Yes | `NULL` | — | Factors that add up to `risk_score`. `NULL` for alerts stored before v1.2.17. |
 | `mitre_technique` | `VARCHAR(32)` | Yes | `NULL` | Format `T[0-9]{4}(\.[0-9]{3})?` | MITRE ATT&CK technique reference ID. |
 | `status` | `VARCHAR(32)` | No | `'OPEN'` | `IN ('OPEN', 'INVESTIGATING', 'RESOLVED', 'FALSE_POSITIVE')` | Investigation lifecycle state. |
 | `raw_log` | `TEXT` | Yes | `NULL` | — | Original raw log string for forensic verification. |
@@ -182,6 +184,7 @@ CREATE TABLE alerts (
     username VARCHAR(128) NULL,
     severity VARCHAR(16) NOT NULL DEFAULT 'MEDIUM' CHECK (severity IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')),
     risk_score INTEGER NOT NULL DEFAULT 0 CHECK (risk_score BETWEEN 0 AND 100),
+    risk_factors JSON NULL,
     mitre_technique VARCHAR(32) NULL,
     status VARCHAR(32) NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'INVESTIGATING', 'RESOLVED', 'FALSE_POSITIVE')),
     raw_log TEXT NULL,

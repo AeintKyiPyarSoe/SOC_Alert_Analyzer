@@ -66,3 +66,20 @@ class Incident(Base):
         Index("idx_incidents_correlation_status", "correlation_key", "status"),
     )
 
+
+def demo_only_incident_filter() -> tuple:
+    """
+    Conditions selecting incidents that unauthenticated visitors may see: at least one member
+    alert, and every member alert is simulated. An incident without alerts is not proven to be
+    demonstration data and stays hidden.
+    """
+    from app.models.alert import Alert
+    return (
+        Incident.alerts.any(Alert.telemetry_origin == "SIMULATED_DEMO"),
+        ~Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO"),
+    )
+
+
+def is_demo_only_incident(incident: Incident) -> bool:
+    """Python counterpart of demo_only_incident_filter() for a loaded incident."""
+    return bool(incident.alerts) and all(a.telemetry_origin == "SIMULATED_DEMO" for a in incident.alerts)

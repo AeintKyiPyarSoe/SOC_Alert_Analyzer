@@ -2,93 +2,88 @@ import csv
 import io
 import json
 import logging
-from datetime import datetime, timezone
+import re
 from typing import List, Dict, Any, Optional
 from app.parsers.base import BaseParser
+from app.parsers.json_records import load_json_records
 
 logger = logging.getLogger(__name__)
 
 class GenericLogParser(BaseParser):
     """
-    Parser for generic security logs in JSON or CSV format.
+    Parser for generic security logs in JSON, JSONL or CSV format.
     Allows importing alerts from any custom tool, script, antivirus, or CSV report.
+
+    A record must carry at least one recognizable security field; unrelated data is
+    rejected rather than turned into placeholder alerts.
     """
 
+    DESCRIPTION_KEYS = ("description", "message", "title", "alert")
+    EVENT_TYPE_KEYS = ("event_type", "classification", "category")
+    SOURCE_IP_KEYS = ("source_ip", "src_ip", "src", "ip")
+    DESTINATION_IP_KEYS = ("destination_ip", "dest_ip", "dst_ip", "dst")
+    MITRE_KEYS = ("mitre_technique", "mitre_attack", "technique_id")
+
     def parse(self, content: str) -> List[Dict[str, Any]]:
-        content = content.strip()
+        content = content.lstrip("\ufeff").strip()
         if not content:
             return []
 
-        # Try JSON first
+        # JSON input is never reinterpreted as CSV: broken JSON must be reported, not guessed
         if content.startswith("[") or content.startswith("{"):
+            rows = load_json_records(content)
+        else:
+            header = content.split("\n", 1)[0]
+            delimiter = max((",", ";", "\t"), key=header.count)
             try:
-                data = json.loads(content)
-                items = data if isinstance(data, list) else [data]
-                events = []
-                for item in items:
-                    if isinstance(item, dict):
-                        ev = self._from_dict(item)
-                        if ev:
-                            events.append(ev)
-                if events:
-                    return events
-            except json.JSONDecodeError:
-                pass
+                rows = list(csv.DictReader(io.StringIO(content), delimiter=delimiter))
+            except csv.Error as e:
+                logger.debug(f"CSV parsing error: {e}")
+                return []
 
-        # Try CSV
-        try:
-            reader = csv.DictReader(io.StringIO(content))
-            events = []
-            for row in reader:
-                ev = self._from_dict(row)
-                if ev:
-                    events.append(ev)
-            if events:
-                return events
-        except Exception as e:
-            logger.debug(f"CSV parsing error: {e}")
+        events = (self.parse_record(row) for row in rows)
+        return [ev for ev in events if ev]
 
-        return []
+    def parse_record(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return self._from_dict(item)
 
     def _from_dict(self, d: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         # Normalize key names to lowercase
         lower_d = {k.lower().strip(): v for k, v in d.items() if isinstance(k, str)}
 
-        desc = (
-            lower_d.get("description") or
-            lower_d.get("message") or
-            lower_d.get("title") or
-            lower_d.get("alert") or
-            "Security Anomaly"
-        )
+        def pick(*keys: str) -> Optional[str]:
+            for key in keys:
+                value = lower_d.get(key)
+                if value not in (None, "", [], {}):
+                    return value if isinstance(value, str) else (
+                        json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+                    )
+            return None
 
-        event_type = (
-            lower_d.get("event_type") or
-            lower_d.get("classification") or
-            lower_d.get("category") or
-            "security_anomaly"
-        )
+        desc = pick(*self.DESCRIPTION_KEYS)
+        event_type = pick(*self.EVENT_TYPE_KEYS)
+        src_ip = pick(*self.SOURCE_IP_KEYS)
+        dst_ip = pick(*self.DESTINATION_IP_KEYS)
+        if not any((desc, event_type, src_ip, dst_ip)):
+            return None
 
-        src_ip = lower_d.get("source_ip") or lower_d.get("src_ip") or lower_d.get("src") or lower_d.get("ip")
-        dst_ip = lower_d.get("destination_ip") or lower_d.get("dst_ip") or lower_d.get("dst")
+        src_port = pick("source_port", "src_port", "sport")
+        dst_port = pick("destination_port", "dest_port", "dst_port", "dport")
+        mitre = (pick(*self.MITRE_KEYS) or "").strip().upper()
 
-        src_port = lower_d.get("source_port") or lower_d.get("src_port") or lower_d.get("sport")
-        dst_port = lower_d.get("destination_port") or lower_d.get("dst_port") or lower_d.get("dport")
-
-        username = lower_d.get("username") or lower_d.get("user") or lower_d.get("account")
-        source_type = lower_d.get("source_type") or lower_d.get("source") or "Generic_Log"
-
-        ts = lower_d.get("timestamp") or lower_d.get("time") or lower_d.get("date")
-
-        return {
-            "source_type": source_type,
-            "timestamp": ts or datetime.now(timezone.utc).isoformat(),
-            "event_type": str(event_type).replace(" ", "_").lower(),
-            "description": str(desc),
-            "source_ip": str(src_ip) if src_ip else None,
-            "destination_ip": str(dst_ip) if dst_ip else None,
-            "source_port": int(src_port) if src_port and str(src_port).isdigit() else None,
-            "destination_port": int(dst_port) if dst_port and str(dst_port).isdigit() else None,
-            "username": str(username) if username else None,
+        event = {
+            "source_type": pick("source_type", "source") or "Generic_Log",
+            "timestamp": lower_d.get("timestamp") or lower_d.get("@timestamp") or lower_d.get("time") or lower_d.get("date"),
+            "event_type": re.sub(r"\s+", "_", (event_type or "security_anomaly").strip()).lower(),
+            "description": desc or "Security Anomaly",
+            "reported_severity": pick("severity", "priority"),
+            "source_ip": src_ip,
+            "destination_ip": dst_ip,
+            "source_port": int(src_port) if src_port and src_port.isdigit() else None,
+            "destination_port": int(dst_port) if dst_port and dst_port.isdigit() else None,
+            "username": pick("username", "user", "account"),
             "raw_log": json.dumps(d)
         }
+        if re.fullmatch(r"T\d{4}(?:\.\d{3})?", mitre):
+            event["mitre_technique"] = mitre
+        return event

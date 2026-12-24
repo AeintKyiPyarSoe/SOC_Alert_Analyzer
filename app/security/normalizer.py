@@ -1,8 +1,8 @@
 import re
-import email.utils
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
 
+from app.parsers.timestamps import parse_timestamp
 from app.security.mitre_mapper import MitreMapper
 from app.security.risk_engine import RiskEngine
 from app.security.ip_utils import IPClassifier
@@ -21,9 +21,9 @@ class AlertNormalizer:
 
     @classmethod
     def normalize(cls, raw_event: Dict[str, Any]) -> Dict[str, Any]:
-        source_type = raw_event.get("source_type", "Unknown")
+        source_type = cls._clean_text(raw_event.get("source_type"), 32) or "Unknown"
         telemetry_origin = raw_event.get("telemetry_origin") or cls._infer_telemetry_origin(source_type, raw_event)
-        event_type = raw_event.get("event_type", "security_anomaly")
+        event_type = cls._clean_text(raw_event.get("event_type"), 64) or "security_anomaly"
 
         # Sanitize and validate IP addresses using IPClassifier
         source_ip = IPClassifier.sanitize_ip(raw_event.get("source_ip"))
@@ -34,15 +34,10 @@ class AlertNormalizer:
         destination_port = cls._sanitize_port(raw_event.get("destination_port"))
 
         # Sanitize Username
-        raw_user = raw_event.get("username")
-        if raw_user is not None:
-            user_clean = str(raw_user).strip()
-            username = user_clean if user_clean else None
-        else:
-            username = None
+        username = cls._clean_text(raw_event.get("username"), 128)
 
         # Detailed Description Synthesis (never leave ambiguous "Security Event Detected")
-        raw_desc = (raw_event.get("description") or "").strip()
+        raw_desc = cls._clean_text(raw_event.get("description")) or ""
         if not raw_desc or raw_desc.lower() in ("security event detected", "security event", "security anomaly", "event", "alert"):
             description = cls._synthesize_detailed_description(
                 raw_event, event_type, source_type, source_ip, destination_ip, source_port, destination_port, username
@@ -70,17 +65,18 @@ class AlertNormalizer:
 
         # Calculate Risk Score & Severity
         raw_level = raw_event.get("rule_level") or raw_event.get("suricata_severity")
-        risk_score, severity, _ = RiskEngine.calculate_risk(
+        risk_score, severity, risk_factors = RiskEngine.calculate_risk(
             event_type=event_type,
             source_type=source_type,
             raw_level=raw_level,
             frequency_count=raw_event.get("frequency_count", 1),
             is_external_ip=is_external,
             is_known_attack_signature=is_known_signature,
-            is_privileged_user=is_privileged
+            is_privileged_user=is_privileged,
+            reported_severity=raw_event.get("reported_severity")
         )
 
-        raw_log = raw_event.get("raw_log")
+        raw_log = cls._clean_text(raw_event.get("raw_log"))
         if not is_valid_timestamp:
             raw_log = f"[INVALID_TIMESTAMP_DETECTED: original='{raw_event.get('timestamp')}']\n{raw_log or ''}".strip()
 
@@ -98,10 +94,19 @@ class AlertNormalizer:
             "username": username,
             "severity": severity,
             "risk_score": risk_score,
+            "risk_factors": risk_factors,
             "mitre_technique": mitre_technique,
             "status": "OPEN",
             "raw_log": raw_log
         }
+
+    @staticmethod
+    def _clean_text(value: Any, max_length: Optional[int] = None) -> Optional[str]:
+        """Strips text, removes NUL characters (rejected by PostgreSQL) and enforces column width."""
+        if value is None:
+            return None
+        text = str(value).replace("\x00", "").strip()
+        return (text[:max_length] if max_length else text) or None
 
     @staticmethod
     def _infer_telemetry_origin(source_type: str, raw_event: Dict[str, Any]) -> str:
@@ -122,86 +127,10 @@ class AlertNormalizer:
         Returns a tuple: (normalized_utc_datetime, is_valid_timestamp_boolean).
         Invalid or missing timestamps are explicitly identified with is_valid=False.
         """
-        if isinstance(ts_val, datetime):
-            if ts_val.tzinfo is None:
-                return ts_val.replace(tzinfo=timezone.utc), True
-            return ts_val.astimezone(timezone.utc), True
-
-        # Check numeric epoch timestamps
-        if isinstance(ts_val, (int, float)):
-            try:
-                # 13 digits = milliseconds epoch
-                if ts_val > 1e11:
-                    return datetime.fromtimestamp(ts_val / 1000.0, tz=timezone.utc), True
-                return datetime.fromtimestamp(ts_val, tz=timezone.utc), True
-            except (ValueError, OverflowError, OSError):
-                return datetime.now(timezone.utc), False
-
-        if not ts_val or not isinstance(ts_val, str):
+        parsed = parse_timestamp(ts_val)
+        if parsed is None:
             return datetime.now(timezone.utc), False
-
-        ts_str = ts_val.strip()
-        if not ts_str:
-            return datetime.now(timezone.utc), False
-
-        # Numeric epoch string
-        if ts_str.isdigit():
-            try:
-                val = int(ts_str)
-                if val > 1e11:
-                    return datetime.fromtimestamp(val / 1000.0, tz=timezone.utc), True
-                return datetime.fromtimestamp(val, tz=timezone.utc), True
-            except Exception:
-                pass
-
-        # 1. ISO 8601 with or without Z
-        iso_str = ts_str
-        if iso_str.endswith("Z"):
-            iso_str = iso_str[:-1] + "+00:00"
-        try:
-            dt = datetime.fromisoformat(iso_str)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc), True
-        except ValueError:
-            pass
-
-        # 2. RFC 2822 / Email format (e.g. "Mon, 20 Oct 2026 01:30:39 +0000")
-        try:
-            dt = email.utils.parsedate_to_datetime(ts_str)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc), True
-        except Exception:
-            pass
-
-        # 3. Apache / Nginx Combined Log format: "10/Sep/2026:10:00:00 +0000"
-        for fmt in (
-            "%d/%b/%Y:%H:%M:%S %z",
-            "%d/%b/%Y:%H:%M:%S",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M:%S.%f",
-            "%Y/%m/%d %H:%M:%S",
-        ):
-            try:
-                dt = datetime.strptime(ts_str, fmt)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                return dt.astimezone(timezone.utc), True
-            except ValueError:
-                pass
-
-        # 4. Syslog format (e.g. "Sep 10 10:00:00" or "Oct 20 01:30:39")
-        try:
-            current_year = datetime.now(timezone.utc).year
-            dt = datetime.strptime(f"{current_year} {ts_str}", "%Y %b %d %H:%M:%S")
-            dt = dt.replace(tzinfo=timezone.utc)
-            return dt, True
-        except ValueError:
-            pass
-
-        # Parsing failed -> explicitly return fallback with is_valid=False
-        return datetime.now(timezone.utc), False
+        return parsed, True
 
     @staticmethod
     def _sanitize_port(port_val: Any) -> Optional[int]:

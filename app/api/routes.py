@@ -1,17 +1,17 @@
 import uuid
 import threading
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import List, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Request, Response, status
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, or_, and_, func
+from sqlalchemy import desc, or_, func
 
 from app.config import settings
 from app.database.connection import get_db
 from app.models.alert import Alert
-from app.models.incident import Incident
+from app.models.incident import Incident, IncidentAlert, demo_only_incident_filter, is_demo_only_incident
 from app.schemas.alert import (
     AlertResponse, AlertStatusUpdate, DashboardStats
 )
@@ -19,7 +19,8 @@ from app.schemas.incident import (
     IncidentResponse, IncidentDetailResponse, IncidentStatusUpdate
 )
 from app.parsers import get_parser, detect_source_type
-from app.security.normalizer import AlertNormalizer
+from app.security.ingestion import AlertIngestor
+from app.security.stats import dashboard_stats, visible_alerts
 from app.security.correlator import IncidentCorrelator
 from app.security.remediation import get_remediation_guidance
 from app.security.mitre_mapper import MitreMapper
@@ -242,147 +243,18 @@ async def upload_log_file(
             detail=f"Uploaded log file extracted {len(raw_events)} events, which exceeds the limit of {settings.MAX_EVENTS_PER_UPLOAD} events per upload."
         )
 
-    # Normalize and persist alerts using bounded memory batches with recurrence tracking
-    total_ingested = 0
-    batch_chunk: List[Alert] = []
-    batch_size = getattr(settings, "DB_BATCH_SIZE", 250)
-    dedup_window = getattr(settings, "DEDUP_WINDOW_SECONDS", 300)
-
-    # In-memory index of active candidate alerts for intra-batch recurrence deduplication:
-    # Key: (origin, event_type, description, source_type, source_ip, destination_ip, username)
-    # Value: List[Alert]
-    active_candidates: dict = {}
-
-    def _get_candidate_key(norm: dict, orig: str) -> tuple:
-        return (
-            orig,
-            norm["event_type"],
-            norm["description"],
-            norm["source_type"],
-            norm.get("source_ip"),
-            norm.get("destination_ip"),
-            norm.get("username"),
-        )
-
+    # Normalize and persist alerts in bounded batches, then correlate in the same transaction
     try:
-        for raw_ev in raw_events:
-            raw_ev.setdefault("telemetry_origin", "HISTORICAL_LOG")
-            normalized = AlertNormalizer.normalize(raw_ev)
-            ev_ts = normalized["timestamp"]
-            if ev_ts.tzinfo is None:
-                ev_ts = ev_ts.replace(tzinfo=timezone.utc)
-            origin = normalized.get("telemetry_origin") or "HISTORICAL_LOG"
-
-            window_start = ev_ts - timedelta(seconds=dedup_window)
-            window_end = ev_ts + timedelta(seconds=dedup_window)
-            cand_key = _get_candidate_key(normalized, origin)
-
-            existing: Optional[Alert] = None
-
-            # 1. Intra-batch fast lookup: Check in-memory active candidates from this ingestion run
-            if cand_key in active_candidates:
-                for cand in reversed(active_candidates[cand_key]):
-                    c_first = cand.first_seen or cand.timestamp
-                    if c_first.tzinfo is None:
-                        c_first = c_first.replace(tzinfo=timezone.utc)
-                    c_last = cand.last_seen or cand.timestamp
-                    if c_last.tzinfo is None:
-                        c_last = c_last.replace(tzinfo=timezone.utc)
-                    if c_last >= window_start and c_first <= window_end:
-                        existing = cand
-                        break
-
-            # 2. Database query fallback: If not matched in-memory, query database for pre-existing alerts
-            if existing is None:
-                origin_filter = (
-                    or_(Alert.telemetry_origin == origin, Alert.telemetry_origin.is_(None))
-                    if origin == "HISTORICAL_LOG"
-                    else (Alert.telemetry_origin == origin)
-                )
-                existing = db.query(Alert).filter(
-                    origin_filter,
-                    Alert.event_type == normalized["event_type"],
-                    Alert.description == normalized["description"],
-                    Alert.source_type == normalized["source_type"],
-                    Alert.source_ip == normalized.get("source_ip"),
-                    Alert.destination_ip == normalized.get("destination_ip"),
-                    Alert.username == normalized.get("username"),
-                    Alert.status == "OPEN",
-                    or_(
-                        Alert.last_seen >= window_start,
-                        and_(Alert.last_seen.is_(None), Alert.timestamp >= window_start)
-                    ),
-                    or_(
-                        Alert.first_seen <= window_end,
-                        and_(Alert.first_seen.is_(None), Alert.timestamp <= window_end)
-                    )
-                ).order_by(
-                    desc(func.coalesce(Alert.last_seen, Alert.timestamp))
-                ).first()
-
-                if existing is not None:
-                    active_candidates.setdefault(cand_key, []).append(existing)
-
-            if existing is not None:
-                existing.occurrence_count = (existing.occurrence_count or 1) + 1
-                curr_first = existing.first_seen or existing.timestamp or ev_ts
-                if curr_first.tzinfo is None:
-                    curr_first = curr_first.replace(tzinfo=timezone.utc)
-                curr_last = existing.last_seen or existing.timestamp or ev_ts
-                if curr_last.tzinfo is None:
-                    curr_last = curr_last.replace(tzinfo=timezone.utc)
-                existing.first_seen = min(curr_first, ev_ts)
-                existing.last_seen = max(curr_last, ev_ts)
-                total_ingested += 1
-                continue
-
-            alert = Alert(
-                id=uuid.uuid4(),
-                timestamp=normalized["timestamp"],
-                is_valid_timestamp=normalized["is_valid_timestamp"],
-                source_type=normalized["source_type"],
-                telemetry_origin=normalized["telemetry_origin"],
-                event_type=normalized["event_type"],
-                description=normalized["description"],
-                source_ip=normalized["source_ip"],
-                destination_ip=normalized["destination_ip"],
-                source_port=normalized["source_port"],
-                destination_port=normalized["destination_port"],
-                username=normalized["username"],
-                severity=normalized["severity"],
-                risk_score=normalized["risk_score"],
-                mitre_technique=normalized["mitre_technique"],
-                status="OPEN",
-                raw_log=normalized.get("raw_log"),
-                occurrence_count=1,
-                first_seen=normalized["timestamp"],
-                last_seen=normalized["timestamp"]
-            )
-            db.add(alert)
-            batch_chunk.append(alert)
-            active_candidates.setdefault(cand_key, []).append(alert)
-            total_ingested += 1
-
-            # Periodically flush in bounded batches to balance memory and I/O
-            if len(batch_chunk) >= batch_size:
-                db.flush()
-                batch_chunk.clear()
-
-        # Final flush for any remaining batched alerts before correlation
-        if batch_chunk:
-            db.flush()
-            batch_chunk.clear()
-
-        # Trigger Incident Correlation within the protected transaction
-        incidents = IncidentCorrelator.correlate_alerts(db)
+        ingestor = AlertIngestor(db)
+        ingestor.add_all(raw_events)
+        incidents = ingestor.correlate()
+        total_ingested = ingestor.events_ingested
 
         # Commit entire atomic transaction (alerts + incidents)
         db.commit()
 
         # Broadcast structured summary notification over WebSocket to connected analysts
         try:
-            total_alerts = db.query(func.count(Alert.id)).scalar() or 0
-            total_incidents = db.query(func.count(Incident.id)).scalar() or 0
             import_summary = {
                 "type": "IMPORT_SUMMARY",
                 "origin": "HISTORICAL_LOG",
@@ -390,10 +262,7 @@ async def upload_log_file(
                 "source_type": detected_source,
                 "alerts_ingested": total_ingested,
                 "incidents_created": len(incidents),
-                "stats": {
-                    "total_alerts": total_alerts,
-                    "total_incidents": total_incidents,
-                }
+                "stats": dashboard_stats(db)
             }
             await stream_manager.broadcast(import_summary)
         except Exception as ws_err:
@@ -410,37 +279,41 @@ async def upload_log_file(
             detail=f"Database transaction failure during alert ingestion: {str(exc)}"
         )
 
+    duplicates = total_ingested - len(ingestor.created)
+    recurrence_note = (
+        f" {duplicates} repeated events were counted on existing alerts." if duplicates else ""
+    )
     return {
         "status": "success",
-        "message": f"Successfully ingested {total_ingested} alerts from '{safe_filename}'.",
+        "message": f"Successfully ingested {total_ingested} alerts from '{safe_filename}'.{recurrence_note}",
         "source_type_used": detected_source,
         "alerts_count": total_ingested,
+        "unique_alerts": len(ingestor.created),
         "incidents_created": len(incidents)
     }
 
 @router.get("/alerts", response_model=List[AlertResponse])
 def get_alerts(
     severity: Optional[str] = Query(None, description="Filter by severity (LOW, MEDIUM, HIGH, CRITICAL)"),
-    status_filter: Optional[str] = Query(None, alias="status", description="Filter by status (OPEN, INVESTIGATING, RESOLVED, FALSE_POSITIVE)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter by status; separate several with commas (OPEN, INVESTIGATING, RESOLVED, FALSE_POSITIVE)"),
     source_type: Optional[str] = Query(None, description="Filter by source tool (Wazuh, Suricata, Linux_Auth)"),
     origin: Optional[str] = Query(None, description="Filter by telemetry origin (HOST_TELEMETRY, HISTORICAL_LOG, SIMULATED_DEMO, SECURITY_DRILL)"),
     search: Optional[str] = Query(None, description="Search across IP, username, description"),
+    sort: str = Query("newest", pattern="^(newest|priority)$", description="newest first, or highest risk score first"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user)
 ):
     """Retrieve normalized alerts with multi-attribute filtering and pagination."""
-    query = db.query(Alert)
-
-    # Protect sensitive genuine host alerts from unauthenticated anonymous users
-    if user.username in ("anonymous", "demo_viewer"):
-        query = query.filter(Alert.telemetry_origin == "SIMULATED_DEMO")
+    # Guests only see simulated alerts. An explicit origin filter also finds alerts of a paused simulation
+    is_guest = user.username in ("anonymous", "demo_viewer")
+    query = db.query(Alert) if origin and not is_guest else visible_alerts(db, is_guest)
 
     if severity:
         query = query.filter(Alert.severity == severity.upper())
     if status_filter:
-        query = query.filter(Alert.status == status_filter.upper())
+        query = query.filter(Alert.status.in_([v.strip() for v in status_filter.upper().split(",")]))
     if source_type:
         query = query.filter(Alert.source_type.ilike(f"%{source_type}%"))
     if origin:
@@ -457,6 +330,8 @@ def get_alerts(
             )
         )
 
+    if sort == "priority":
+        query = query.order_by(desc(Alert.risk_score))
     alerts = query.order_by(desc(Alert.timestamp)).offset(offset).limit(limit).all()
     return alerts
 
@@ -514,7 +389,14 @@ def delete_alert(
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found.")
 
+    parent_incidents = list(alert.incidents)
+    db.query(IncidentAlert).filter(IncidentAlert.alert_id == alert.id).delete()
+    db.expire(alert, ["incidents"])
     db.delete(alert)
+    db.flush()
+    for incident in parent_incidents:
+        db.expire(incident, ["alerts"])
+        IncidentCorrelator.recalculate_after_removal(db, incident)
     db.commit()
     return {
         "status": "success",
@@ -539,7 +421,7 @@ def get_incidents(
         query = query.filter(Incident.status == status_filter.upper())
     # Protect sensitive genuine incidents from unauthenticated anonymous users
     if user.username in ("anonymous", "demo_viewer"):
-        query = query.filter(~Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO"))
+        query = query.filter(*demo_only_incident_filter())
     incidents = query.order_by(desc(Incident.risk_score), desc(Incident.last_seen)).offset(offset).limit(limit).all()
     return incidents
 
@@ -555,8 +437,7 @@ def get_incident_detail(
         raise HTTPException(status_code=404, detail="Incident not found.")
 
     if user.username in ("anonymous", "demo_viewer"):
-        has_real_alerts = any(a.telemetry_origin != "SIMULATED_DEMO" for a in incident.alerts)
-        if has_real_alerts:
+        if not is_demo_only_incident(incident):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required to view genuine incident telemetry."
@@ -605,40 +486,7 @@ def get_dashboard_stats(
     Enforces user-aware authorization: anonymous/demo clients only receive statistics
     derived from SIMULATED_DEMO telemetry, preventing exposure of private operational metrics.
     """
-    if user.username in ("anonymous", "demo_viewer"):
-        base_q = db.query(Alert).filter(Alert.telemetry_origin == "SIMULATED_DEMO")
-        incidents_q = db.query(Incident).filter(~Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO"))
-        total_incidents = incidents_q.with_entities(func.count(Incident.id)).scalar() or 0
-    else:
-        base_q = db.query(Alert)
-        if not settings.DEMO_MODE:
-            base_q = base_q.filter(Alert.telemetry_origin != "SIMULATED_DEMO")
-            total_incidents = db.query(func.count(Incident.id)).filter(
-                Incident.alerts.any(Alert.telemetry_origin != "SIMULATED_DEMO")
-            ).scalar() or 0
-        else:
-            total_incidents = db.query(func.count(Incident.id)).scalar() or 0
-
-    total_alerts = base_q.with_entities(func.count(Alert.id)).scalar() or 0
-
-    sev_rows = base_q.with_entities(Alert.severity, func.count(Alert.id)).group_by(Alert.severity).all()
-    sev_map = {row[0]: row[1] for row in sev_rows}
-
-    status_rows = base_q.with_entities(Alert.status, func.count(Alert.id)).group_by(Alert.status).all()
-    status_map = {row[0]: row[1] for row in status_rows}
-
-    return DashboardStats(
-        total_alerts=total_alerts,
-        critical_count=sev_map.get("CRITICAL", 0),
-        high_count=sev_map.get("HIGH", 0),
-        medium_count=sev_map.get("MEDIUM", 0),
-        low_count=sev_map.get("LOW", 0),
-        open_count=status_map.get("OPEN", 0),
-        investigating_count=status_map.get("INVESTIGATING", 0),
-        resolved_count=status_map.get("RESOLVED", 0),
-        false_positive_count=status_map.get("FALSE_POSITIVE", 0),
-        total_incidents=total_incidents
-    )
+    return DashboardStats(**dashboard_stats(db, is_guest=user.username in ("anonymous", "demo_viewer")))
 
 # -------------------------------------------------------------
 # REST API: Telemetry & Simulation Controls
@@ -733,11 +581,14 @@ def trigger_host_security_audit(
     """
     from app.security.host_sensor import host_sensor
     created = host_sensor.run_full_audit(db)
-    incidents = IncidentCorrelator.correlate_alerts(db)
+    incidents = host_sensor.affected_incidents(db, created)
+    message = f"Host security audit complete. Found {len(created)} new findings."
+    if host_sensor.security_log_accessible is False:
+        message += " The Windows Security log was skipped: start the program as administrator to include failed logons."
 
     return {
         "status": "success",
-        "message": f"Host security audit complete. Found {len(created)} anomalous findings.",
+        "message": message,
         "findings_count": len(created),
         "incidents_created": len(incidents),
         "host": host_sensor.get_host_info()
@@ -755,16 +606,11 @@ async def trigger_host_test_drill(
     from app.security.host_sensor import host_sensor
     res = host_sensor.run_test_drill(db)
     if res.get("status") == "success" and "alert" in res:
-        total_alerts = db.query(func.count(Alert.id)).scalar() or 0
-        total_incidents = db.query(func.count(Incident.id)).scalar() or 0
         payload = {
             "type": "LIVE_THREAT",
             "origin": res["alert"].get("telemetry_origin", "SECURITY_DRILL"),
             "alert": res["alert"],
-            "stats": {
-                "total_alerts": total_alerts,
-                "total_incidents": total_incidents
-            }
+            "stats": dashboard_stats(db)
         }
         await stream_manager.broadcast(payload)
     return res
@@ -779,7 +625,6 @@ def clear_all_alerts(
     If host monitoring is paused, purges all alerts without re-scanning or recreating baseline alerts.
     Requires elevated ADMIN role.
     """
-    from app.models.incident import IncidentAlert
     from app.security.host_sensor import host_sensor
     db.query(IncidentAlert).delete()
     db.query(Incident).delete()
@@ -790,7 +635,7 @@ def clear_all_alerts(
 
     if stream_manager.host_monitoring_active:
         created = host_sensor.run_full_audit(db)
-        incidents = IncidentCorrelator.correlate_alerts(db)
+        incidents = host_sensor.affected_incidents(db, created)
         msg = f"All historical records cleared. Re-scanned host system: {len(created)} genuine findings."
         real_count = len(created)
         incidents_count = len(incidents)
@@ -897,26 +742,21 @@ def load_sample_dataset_route(
             detail=f"Invalid dataset type: {dataset_type}. Supported types: wazuh, suricata, linux_auth, windows, web, multi_stage"
         )
 
-    for raw in raw_events:
-        raw.setdefault("telemetry_origin", "HISTORICAL_LOG")
-        norm = AlertNormalizer.normalize(raw)
-        alert = Alert(
-            id=uuid.uuid4(),
-            occurrence_count=1,
-            first_seen=norm["timestamp"],
-            last_seen=norm["timestamp"],
-            **norm
-        )
-        db.add(alert)
-        created.append(alert)
-
-    db.commit()
-    incidents = IncidentCorrelator.correlate_alerts(db)
+    # Same path as file uploads: loading a dataset twice updates recurrence counts
+    ingestor = AlertIngestor(db)
+    try:
+        ingestor.add_all(raw_events)
+        incidents = ingestor.correlate()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return {
         "status": "success",
-        "message": f"Successfully loaded {len(created)} sample {dtype} alerts.",
-        "alerts_count": len(created),
+        "message": f"Successfully loaded {ingestor.events_ingested} sample {dtype} alerts.",
+        "alerts_count": ingestor.events_ingested,
+        "unique_alerts": len(ingestor.created),
         "incidents_created": len(incidents)
     }
 

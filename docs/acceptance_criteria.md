@@ -51,7 +51,7 @@ Each feature includes:
 - **Then** the system ingests, normalizes, scores, correlates, and attributes MITRE techniques without connecting to external services or requiring live API keys.
 
 #### Verification Checklist
-- [ ] Accepts `.json`, `.log`, `.txt`, `.eve`, `.xml`, and `.csv` extensions.
+- [ ] Accepts `.json`, `.jsonl`, `.ndjson`, `.log`, `.txt`, `.eve`, `.xml`, and `.csv` extensions.
 - [ ] Successfully processes Wazuh JSON alerts.
 - [ ] Successfully processes Suricata EVE JSON events.
 - [ ] Successfully processes Linux `auth.log` text records.

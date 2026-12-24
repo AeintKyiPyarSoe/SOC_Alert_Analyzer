@@ -61,7 +61,7 @@
       "expected_technique": "T1053.005",
       "technique_match": true,
       "event_type": "windows_scheduled_task",
-      "description": "[Event 4698] Windows Scheduled Task Created (User: operator)",
+      "description": "[Event 4698] Windows Scheduled Task Created (Task: \\Microsoft\\Windows\\MaintenanceUpdater) (User: operator)",
       "correct": true
     },
     {
