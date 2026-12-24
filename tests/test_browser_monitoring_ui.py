@@ -34,7 +34,7 @@ from app.security.stream import stream_manager
 import uvicorn
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
@@ -547,11 +547,11 @@ def test_sign_in_and_out_refresh_the_page(browser_instance, browser_server, stor
         page.locator("#header-auth-btn").click()
         page.locator("#auth-key-input").fill(settings.ANALYST_API_KEY)
         page.locator("#btn-auth-submit").click()
-        page.wait_for_function("() => document.getElementById('status-count-all').textContent.trim() === '120'", timeout=8000)
-        page.wait_for_function("() => document.getElementById('header-auth-label').textContent.includes('Analyst')", timeout=5000)
+        expect(page.locator("#status-count-all")).to_have_text("120", timeout=8000)
+        expect(page.locator("#header-auth-label")).to_contain_text("Analyst", timeout=5000)
         page.locator("#header-auth-btn").click()
         page.locator("#btn-auth-logout").click()
-        page.wait_for_function("() => document.getElementById('status-count-all').textContent.trim() === '0'", timeout=8000)
+        expect(page.locator("#status-count-all")).to_have_text("0", timeout=8000)
     finally:
         context.close()
 
