@@ -85,7 +85,8 @@ jobs:
 
   browser-e2e:
     name: Playwright Chromium Browser Automation Suite (Scenarios 1-10)
-    runs-on: ubuntu-latest
+    # Playwright 1.50.0 has no Chromium build for Ubuntu 26.04 (ubuntu-latest)
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
