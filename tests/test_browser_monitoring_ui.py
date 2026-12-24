@@ -46,6 +46,17 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
+def wait_until(page, expression: str, timeout: float = 5):
+    """
+    Polls a JavaScript condition. page.wait_for_function() needs eval() in the page when the condition
+    is not met at once, which the application's content security policy forbids.
+    """
+    deadline = time.time() + timeout
+    while not page.evaluate(expression):
+        assert time.time() < deadline, f"Not reached within {timeout} s: {expression}"
+        page.wait_for_timeout(50)
+
+
 @pytest.fixture(scope="module")
 def browser_server():
     """Spins up a lightweight Uvicorn test server on a free port for Playwright tests."""
@@ -320,7 +331,7 @@ def test_scenario_7_connection_loss_distinction(auth_page):
 
     # Verify connection disruption updates pill title without changing monitoring state
     pill = page.locator("#live-sensor-pill")
-    page.wait_for_function("() => document.getElementById('live-sensor-pill')?.title?.includes('Telemetry Stream: Reconnecting')", timeout=5000)
+    wait_until(page, "document.getElementById('live-sensor-pill')?.title?.includes('Telemetry Stream: Reconnecting')", timeout=5)
 
     # Verify monitoring text remains strictly PAUSED
     assert page.locator("#live-sensor-text").text_content().strip() == "HOST SENSOR: PAUSED"
@@ -564,9 +575,9 @@ def test_restarting_the_stream_keeps_one_connection(auth_page):
         window.WebSocket = class extends Native { constructor(...a) { super(...a); window.sockets.push(this); } };
     """)
     page.goto(url)
-    page.wait_for_function("() => window.sockets.some(s => s.readyState === 1)", timeout=8000)
+    wait_until(page, "window.sockets.some(s => s.readyState === 1)", timeout=8)
     page.evaluate("Promise.all([initThreatStream(), initThreatStream(), initThreatStream()])")
-    page.wait_for_function("() => window.sockets.filter(s => s.readyState === 1).length === 1", timeout=8000)
+    wait_until(page, "window.sockets.filter(s => s.readyState === 1).length === 1", timeout=8)
     page.wait_for_timeout(500)
     assert page.evaluate("window.sockets.filter(s => s.readyState <= 1).length") == 1
 
